@@ -4,7 +4,7 @@ import '@testing-library/jest-dom/vitest';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import Customers from './Customers.jsx';
-import { removeCustomerRecord } from '../lib/api';
+import { removeCustomerRecord, updateCustomerRecord } from '../lib/api';
 
 const swr = vi.hoisted(() => ({
   data: null,
@@ -31,6 +31,8 @@ const customerRows = [
     address: 'Kalimanggis RT1/1',
     guarantee: 'SIM',
     idNumber: '13250207001113',
+    rentalCount: 14,
+    lastRentalDate: '2026-07-30T05:00:00.000Z',
     updatedAt: '2026-07-30T05:04:52.000Z',
   },
   {
@@ -40,6 +42,8 @@ const customerRows = [
     address: '',
     guarantee: 'KTP',
     idNumber: '',
+    rentalCount: 0,
+    lastRentalDate: null,
     updatedAt: '2026-07-29T06:28:31.000Z',
   },
 ];
@@ -122,7 +126,7 @@ describe('Customers page layout', () => {
     renderCustomers();
 
     expect(swr.useSWR).toHaveBeenLastCalledWith(
-      ['app/customers', 'user-1', 'tenant-1', 'branch-1', '', 1, 50],
+      ['app/customers', 'user-1', 'tenant-1', 'branch-1', '', 1, 50, 'recent'],
       expect.any(Function),
       { keepPreviousData: true },
     );
@@ -130,7 +134,7 @@ describe('Customers page layout', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Berikutnya' }));
 
     expect(swr.useSWR).toHaveBeenLastCalledWith(
-      ['app/customers', 'user-1', 'tenant-1', 'branch-1', '', 2, 50],
+      ['app/customers', 'user-1', 'tenant-1', 'branch-1', '', 2, 50, 'recent'],
       expect.any(Function),
       { keepPreviousData: true },
     );
@@ -138,20 +142,23 @@ describe('Customers page layout', () => {
 
   it('resets requested pages to one when a search debounces', () => {
     vi.useFakeTimers();
-    renderCustomers();
-    fireEvent.click(screen.getByRole('button', { name: 'Berikutnya' }));
-    fireEvent.change(screen.getByPlaceholderText('Cari nama, nomor HP, alamat, atau identitas'), {
-      target: { value: 'Dewi' },
-    });
+    try {
+      renderCustomers();
+      fireEvent.click(screen.getByRole('button', { name: 'Berikutnya' }));
+      fireEvent.change(screen.getByPlaceholderText('Cari nama, nomor HP, alamat, atau identitas'), {
+        target: { value: 'Dewi' },
+      });
 
-    act(() => vi.advanceTimersByTime(300));
+      act(() => vi.advanceTimersByTime(300));
 
-    expect(swr.useSWR).toHaveBeenLastCalledWith(
-      ['app/customers', 'user-1', 'tenant-1', 'branch-1', 'dewi', 1, 50],
-      expect.any(Function),
-      { keepPreviousData: true },
-    );
-    vi.useRealTimers();
+      expect(swr.useSWR).toHaveBeenLastCalledWith(
+        ['app/customers', 'user-1', 'tenant-1', 'branch-1', 'dewi', 1, 50, 'recent'],
+        expect.any(Function),
+        { keepPreviousData: true },
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('returns to the previous page after deleting its only customer', async () => {
@@ -181,10 +188,56 @@ describe('Customers page layout', () => {
     await waitFor(() => expect(removeCustomerRecord).toHaveBeenCalledWith(finalPageCustomer.id));
     expect(swr.mutate).toHaveBeenCalledWith(expect.any(Function), { revalidate: false });
     expect(swr.useSWR).toHaveBeenLastCalledWith(
-      ['app/customers', 'user-1', 'tenant-1', 'branch-1', '', 2, 50],
+      ['app/customers', 'user-1', 'tenant-1', 'branch-1', '', 2, 50, 'recent'],
       expect.any(Function),
       { keepPreviousData: true },
     );
+  });
+
+  it('renders rental counts and last rental dates and resets page to one when sort changes', () => {
+    renderCustomers();
+
+    expect(screen.getAllByText('14x sewa').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('0x sewa').length).toBeGreaterThan(0);
+
+    const sortSelect = screen.getByLabelText('Urutkan customer');
+    expect(sortSelect).toHaveValue('recent');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Berikutnya' }));
+    fireEvent.change(sortSelect, { target: { value: 'rentals_desc' } });
+
+    expect(swr.useSWR).toHaveBeenLastCalledWith(
+      ['app/customers', 'user-1', 'tenant-1', 'branch-1', '', 1, 50, 'rentals_desc'],
+      expect.any(Function),
+      { keepPreviousData: true },
+    );
+  });
+
+  it('preserves existing rentalCount and lastRentalDate when editing a customer', async () => {
+    updateCustomerRecord.mockResolvedValue({
+      id: 'customer-1',
+      name: 'Asfiyana Updated',
+      phone: '081112400185',
+      address: 'Kalimanggis RT1/1',
+      guarantee: 'SIM',
+      guaranteeOther: '',
+      idNumber: '13250207001113',
+      updatedAt: '2026-08-01T00:00:00.000Z',
+    });
+
+    renderCustomers();
+    fireEvent.click(screen.getAllByRole('button', { name: 'Edit' })[0]);
+    fireEvent.change(screen.getByDisplayValue('Asfiyana Dewi'), { target: { value: 'Asfiyana Updated' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Update Customer' }));
+
+    await waitFor(() => expect(updateCustomerRecord).toHaveBeenCalledTimes(1));
+    const updater = swr.mutate.mock.calls[0][0];
+    const nextCache = updater(swr.data);
+    expect(nextCache.items[0]).toMatchObject({
+      name: 'Asfiyana Updated',
+      rentalCount: 14,
+      lastRentalDate: '2026-07-30T05:00:00.000Z',
+    });
   });
 
   it('keeps the customer table in an independent scroll region with a fixed footer', () => {

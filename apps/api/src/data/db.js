@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { Prisma } from '@prisma/client';
 import { prisma } from './prisma.js';
 import { hashPassword, verifyPassword } from '../auth/password.js';
 import { assertTenantManager } from '../auth/authorization.js';
@@ -34,6 +35,7 @@ const SUBSCRIPTION_STATUSES = new Set(['trial', 'active', 'suspended', 'expired'
 const PAYMENT_STATUSES = new Set(['DP', 'LUNAS']);
 const PAYMENT_METHODS = new Set(['QRIS', 'BANK', 'TUNAI']);
 const EXPENSE_PAYMENT_METHODS = new Set(['QRIS', 'BANK', 'TUNAI', 'LAINNYA']);
+const CUSTOMER_SORT_OPTIONS = new Set(['recent', 'rentals_desc', 'last_rental_desc']);
 const RENTAL_DAY_COUNT_MODES = new Set(['ROLLING_24H', 'DAILY_CUTOFF']);
 const RETURNED_RENTAL_STATUSES = new Set(['returned', 'selesai', 'completed', 'done']);
 const DEFAULT_TENANT_SLUG = 'default-avia';
@@ -315,6 +317,15 @@ function toReturnDto(returnRecord) {
   };
 }
 
+function toIsoOrNull(value) {
+  if (!value) {
+    return null;
+  }
+
+  const parsed = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+}
+
 function toCustomerDto(customer) {
   return {
     id: customer.id,
@@ -324,6 +335,8 @@ function toCustomerDto(customer) {
     guarantee: customer.guarantee,
     guaranteeOther: customer.guaranteeOther || '',
     idNumber: customer.idNumber || '',
+    rentalCount: Number(customer.rentalCount || 0),
+    lastRentalDate: toIsoOrNull(customer.lastRentalDate),
     createdAt: customer.createdAt.toISOString(),
     updatedAt: customer.updatedAt.toISOString(),
   };
@@ -4621,10 +4634,39 @@ export async function updateTenantSettingsByTenantId(tenantId, payload, actor = 
   return toTenantSettingsDto(updated);
 }
 
-export async function listCustomers({ query = '', page = 1, limit = 50 } = {}, context) {
+function normalizeCustomerSort(rawSort) {
+  const candidate = String(rawSort || 'recent').trim().toLowerCase();
+  return CUSTOMER_SORT_OPTIONS.has(candidate) ? candidate : 'recent';
+}
+
+async function getCustomerRentalMetrics(client, { customerId, tenantId, branchId }) {
+  const aggregate = await client.rental.aggregate({
+    where: {
+      customerId,
+      tenantId,
+      branchId,
+      deletedAt: null,
+    },
+    _count: { id: true },
+    _max: { date: true },
+  });
+
+  return {
+    rentalCount: Number(aggregate?._count?.id || 0),
+    lastRentalDate: aggregate?._max?.date || null,
+  };
+}
+
+export async function listCustomers({
+  query = '',
+  page = 1,
+  limit = 50,
+  sort = 'recent',
+} = {}, context) {
   const keyword = String(query || '').trim();
   const normalizedPage = Math.max(1, Math.trunc(Number(page) || 1));
   const pageSize = Math.min(50, Math.max(1, Math.trunc(Number(limit) || 50)));
+  const normalizedSort = normalizeCustomerSort(sort);
   const where = withTenantBranchScope(keyword
     ? {
         AND: [
@@ -4640,13 +4682,60 @@ export async function listCustomers({ query = '', page = 1, limit = 50 } = {}, c
       }
     : {}, context, { includeBranchNull: false });
 
+  const sqlConditions = [];
+  if (context?.tenantId) {
+    sqlConditions.push(Prisma.sql`c."tenantId" = ${context.tenantId}`);
+    if (context?.branchId) {
+      sqlConditions.push(Prisma.sql`c."branchId" = ${context.branchId}`);
+    }
+  }
+  if (keyword) {
+    const escapedPattern = `%${keyword.replace(/[!%_]/g, '!$&')}%`;
+    sqlConditions.push(Prisma.sql`(
+      c."name" ILIKE ${escapedPattern} ESCAPE '!'
+      OR c."phone" ILIKE ${escapedPattern} ESCAPE '!'
+      OR COALESCE(c."idNumber", '') ILIKE ${escapedPattern} ESCAPE '!'
+      OR COALESCE(c."address", '') ILIKE ${escapedPattern} ESCAPE '!'
+    )`);
+  }
+
+  const whereSql = sqlConditions.length > 0
+    ? Prisma.sql`WHERE ${Prisma.join(sqlConditions, ' AND ')}`
+    : Prisma.empty;
+
+  const orderClause = normalizedSort === 'rentals_desc'
+    ? Prisma.sql`ORDER BY COUNT(r."id") DESC, MAX(r."date") DESC NULLS LAST, c."updatedAt" DESC, c."id" DESC`
+    : normalizedSort === 'last_rental_desc'
+      ? Prisma.sql`ORDER BY MAX(r."date") DESC NULLS LAST, COUNT(r."id") DESC, c."updatedAt" DESC, c."id" DESC`
+      : Prisma.sql`ORDER BY c."updatedAt" DESC, c."id" DESC`;
+
+  const offset = (normalizedPage - 1) * pageSize;
+
   const [customers, totalItems] = await prisma.$transaction([
-    prisma.customer.findMany({
-      where,
-      orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
-      skip: (normalizedPage - 1) * pageSize,
-      take: pageSize,
-    }),
+    prisma.$queryRaw`
+      SELECT
+        c."id",
+        c."name",
+        c."phone",
+        c."address",
+        c."guarantee",
+        c."guaranteeOther",
+        c."idNumber",
+        c."createdAt",
+        c."updatedAt",
+        COUNT(r."id")::int AS "rentalCount",
+        MAX(r."date") AS "lastRentalDate"
+      FROM "Customer" c
+      LEFT JOIN "Rental" r
+        ON r."customerId" = c."id"
+       AND r."tenantId" = c."tenantId"
+       AND (c."branchId" IS NULL OR r."branchId" = c."branchId")
+       AND r."deletedAt" IS NULL
+      ${whereSql}
+      GROUP BY c."id"
+      ${orderClause}
+      LIMIT ${pageSize} OFFSET ${offset}
+    `,
     prisma.customer.count({ where }),
   ]);
 
@@ -4666,14 +4755,20 @@ export async function upsertCustomer(payload, context) {
   const branchId = requireBranchId(context);
   const parsedCustomer = parseCustomerInput(payload, { requireGuaranteeOther: true });
 
+  let savedCustomer;
   try {
-    const savedCustomer = await upsertBranchCustomer(prisma, { tenantId, branchId, parsedCustomer });
-    return toCustomerDto(savedCustomer);
+    savedCustomer = await upsertBranchCustomer(prisma, { tenantId, branchId, parsedCustomer });
   } catch (error) {
     if (error?.code !== 'P2002') throw error;
-    const savedCustomer = await upsertBranchCustomer(prisma, { tenantId, branchId, parsedCustomer });
-    return toCustomerDto(savedCustomer);
+    savedCustomer = await upsertBranchCustomer(prisma, { tenantId, branchId, parsedCustomer });
   }
+
+  const metrics = await getCustomerRentalMetrics(prisma, {
+    customerId: savedCustomer.id,
+    tenantId,
+    branchId,
+  });
+  return toCustomerDto({ ...savedCustomer, ...metrics });
 }
 
 export async function updateCustomerById(customerId, payload, context) {
@@ -4713,21 +4808,24 @@ export async function updateCustomerById(customerId, payload, context) {
     }
   }
 
-  const updatedCustomer = await prisma.customer.update({
-    where: { id: targetId },
-    data: {
-      name: parsedCustomer.customerName,
-      phone: parsedCustomer.customerPhone,
-      address: parsedCustomer.customerAddress || null,
-      guarantee: parsedCustomer.guarantee,
-      guaranteeOther: parsedCustomer.guaranteeOther,
-      idNumber: parsedCustomer.customerIdNumber,
-      tenantId,
-      branchId,
-    },
-  });
+  const [updatedCustomer, metrics] = await Promise.all([
+    prisma.customer.update({
+      where: { id: targetId },
+      data: {
+        name: parsedCustomer.customerName,
+        phone: parsedCustomer.customerPhone,
+        address: parsedCustomer.customerAddress || null,
+        guarantee: parsedCustomer.guarantee,
+        guaranteeOther: parsedCustomer.guaranteeOther,
+        idNumber: parsedCustomer.customerIdNumber,
+        tenantId,
+        branchId,
+      },
+    }),
+    getCustomerRentalMetrics(prisma, { customerId: targetId, tenantId, branchId }),
+  ]);
 
-  return toCustomerDto(updatedCustomer);
+  return toCustomerDto({ ...updatedCustomer, ...metrics });
 }
 
 export async function deleteCustomerById(customerId, context) {

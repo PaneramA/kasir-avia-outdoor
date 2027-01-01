@@ -1037,7 +1037,8 @@ export async function apiRoute(req, res, env) {
       const query = (searchParams.get('q') || '').trim();
       const page = Math.max(1, Number.parseInt(searchParams.get('page') || '1', 10) || 1);
       const limit = Math.min(50, Math.max(1, Number.parseInt(searchParams.get('limit') || '50', 10) || 50));
-      sendSuccess(res, 200, await listCustomers({ query, page, limit }, context));
+      const sort = (searchParams.get('sort') || 'recent').trim();
+      sendSuccess(res, 200, await listCustomers({ query, page, limit, sort }, context));
       return true;
     }
 

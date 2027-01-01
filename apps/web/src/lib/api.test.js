@@ -98,20 +98,31 @@ describe('web API client state and requests', () => {
     expect(expiredListener).not.toHaveBeenCalled();
   });
 
-  it('requests and normalizes customer pages', async () => {
+  it('requests and normalizes customer pages with optional sort order', async () => {
     localStorage.setItem('avia_api_token', 'token-1');
-    fetch.mockResolvedValue(jsonResponse({
-      items: [{ id: 'customer-1', name: 'Fuad' }],
-      pagination: { page: 3, pageSize: 50, totalItems: 101, totalPages: 3 },
-    }));
+    fetch
+      .mockResolvedValueOnce(jsonResponse({
+        items: [{ id: 'customer-1', name: 'Fuad', rentalCount: 5, lastRentalDate: '2026-09-01T00:00:00.000Z' }],
+        pagination: { page: 3, pageSize: 50, totalItems: 101, totalPages: 3 },
+      }))
+      .mockResolvedValueOnce(jsonResponse({
+        items: [{ id: 'customer-1', name: 'Fuad', rentalCount: 5, lastRentalDate: '2026-09-01T00:00:00.000Z' }],
+        pagination: { page: 1, pageSize: 50, totalItems: 101, totalPages: 3 },
+      }));
     const api = await loadApi();
 
     await expect(api.fetchCustomers({ query: 'Fuad', page: 3, limit: 50 })).resolves.toEqual({
-      items: [{ id: 'customer-1', name: 'Fuad' }],
+      items: [{ id: 'customer-1', name: 'Fuad', rentalCount: 5, lastRentalDate: '2026-09-01T00:00:00.000Z' }],
       pagination: { page: 3, pageSize: 50, totalItems: 101, totalPages: 3 },
     });
     expect(fetch).toHaveBeenCalledWith(
       expect.stringContaining('/api/customers?q=Fuad&page=3&limit=50'),
+      expect.anything(),
+    );
+
+    await api.fetchCustomers({ query: 'Fuad', page: 1, limit: 50, sort: 'rentals_desc' });
+    expect(fetch).toHaveBeenLastCalledWith(
+      expect.stringContaining('/api/customers?q=Fuad&page=1&limit=50&sort=rentals_desc'),
       expect.anything(),
     );
   });

@@ -69,7 +69,7 @@ describe('application SWR cache policy', () => {
     expect(APP_CACHE_KEYS.users('user-a')).toEqual(['app/users', 'user-a'])
   })
 
-  it('isolates customer searches and pages by normalized query and returns null for incomplete scope', () => {
+  it('isolates customer searches and pages by normalized query and sort and returns null for incomplete scope', () => {
     expect(APP_CACHE_KEYS.customers('user-a', 'tenant-a', 'branch-a', ' Andi ', 1, 50)).toEqual([
       'app/customers',
       'user-a',
@@ -78,7 +78,11 @@ describe('application SWR cache policy', () => {
       'andi',
       1,
       50,
+      'recent',
     ])
+    expect(APP_CACHE_KEYS.customers('user-a', 'tenant-a', 'branch-a', 'andi', 1, 50, 'recent')).not.toEqual(
+      APP_CACHE_KEYS.customers('user-a', 'tenant-a', 'branch-a', 'andi', 1, 50, 'rentals_desc'),
+    )
     expect(APP_CACHE_KEYS.customers('user-a', 'tenant-a', 'branch-a', 'andi', 1, 50)).not.toEqual(
       APP_CACHE_KEYS.customers('user-a', 'tenant-a', 'branch-a', 'budi', 1, 50),
     )
@@ -134,10 +138,12 @@ describe('application SWR cache policy', () => {
     expect(rentalScope(APP_CACHE_KEYS.returnCalendar('user-a', 'tenant-a', 'branch-a', '2026-09-01:2026-09-30', 'Bambang', 'unpaid'))).toBe(true)
     expect(rentalScope(APP_CACHE_KEYS.rentalHistory('user-a', 'tenant-a', 'branch-a', {}))).toBe(true)
     expect(rentalScope(APP_CACHE_KEYS.dashboard('user-a', 'tenant-a', 'branch-a'))).toBe(true)
+    expect(rentalScope(APP_CACHE_KEYS.customers('user-a', 'tenant-a', 'branch-a', 'budi', 1, 50, 'rentals_desc'))).toBe(true)
     expect(financialScope(APP_CACHE_KEYS.financialRecap('user-a', 'tenant-a', 'branch-a', {}))).toBe(true)
 
     expect(rentalScope(APP_CACHE_KEYS.rentals('user-b', 'tenant-a', 'branch-a'))).toBe(false)
     expect(rentalScope(APP_CACHE_KEYS.returnCalendar('user-a', 'tenant-b', 'branch-a', '2026-09-01:2026-09-30'))).toBe(false)
+    expect(rentalScope(APP_CACHE_KEYS.customers('user-a', 'tenant-a', 'branch-b', 'budi', 1, 50, 'rentals_desc'))).toBe(false)
     expect(financialScope(APP_CACHE_KEYS.financialRecap('user-a', 'tenant-b', 'branch-a', {}))).toBe(false)
   })
 })

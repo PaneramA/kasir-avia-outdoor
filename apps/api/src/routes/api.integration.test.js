@@ -2953,3 +2953,300 @@ describe('hardening and flexible pricing integration', () => {
     }
   }, 90_000);
 });
+
+describe('customer rental count and loyalty sorting', () => {
+  it('computes live branch-scoped rentalCount/lastRentalDate, excludes deleted rentals, supports sort, and preserves counts across phone edits and pagination', async () => {
+    const suffix = `${Date.now()}-${Math.floor(Math.random() * 10_000)}`;
+    let tenantId = '';
+    let ownerUserId = '';
+
+    try {
+      const superuserLogin = await callApi('POST', '/api/auth/login', {
+        body: { username: env.adminUsername, password: env.adminPassword },
+      });
+      expect(superuserLogin.status).toBe(200);
+      const superuserToken = superuserLogin.body.data.token;
+
+      const plan = await prisma.plan.findUnique({ where: { code: 'growth' } });
+      const ownerPassword = `Owner!${suffix}`;
+      const onboarding = await callApi('POST', '/api/admin/tenants/onboard', {
+        token: superuserToken,
+        body: {
+          storeName: `Loyalty Store ${suffix}`,
+          storeSlug: `loyalty-store-${suffix}`,
+          tenantStatus: 'active',
+          ownerUsername: `loyalty-owner-${suffix}`,
+          ownerPassword,
+          initialBranchCode: 'cab-a',
+          initialBranchName: 'Cabang A',
+          planId: plan.id,
+          subscriptionStatus: 'active',
+        },
+      });
+      expect(onboarding.status).toBe(201);
+      tenantId = onboarding.body.data.tenant.id;
+      ownerUserId = onboarding.body.data.owner.id;
+      const branchAId = onboarding.body.data.initialBranch.id;
+      const ownerToken = (await callApi('POST', '/api/auth/login', {
+        body: { username: onboarding.body.data.owner.username, password: ownerPassword },
+      })).body.data.token;
+
+      const branchBRes = await callApi('POST', '/api/branches', {
+        token: ownerToken,
+        body: { tenantId, code: 'cab-b', name: 'Cabang B', status: 'active' },
+      });
+      expect(branchBRes.status).toBe(201);
+      const branchBId = branchBRes.body.data.id;
+
+      const itemARes = await callApi('POST', '/api/items', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+        body: { name: 'Tenda Loyalty A', category: 'Tenda', stock: 20, price: 50_000, image: '' },
+      });
+      expect(itemARes.status).toBe(201);
+      const itemAId = itemARes.body.data.id;
+
+      const itemBRes = await callApi('POST', '/api/items', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchBId,
+        body: { name: 'Tenda Loyalty B', category: 'Tenda', stock: 20, price: 50_000, image: '' },
+      });
+      expect(itemBRes.status).toBe(201);
+      const itemBId = itemBRes.body.data.id;
+
+      // Customer with 0 rentals
+      const zeroCustomerRes = await callApi('POST', '/api/customers', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+        body: { name: 'Zero Renter', phone: '081100000000', guarantee: 'KTP' },
+      });
+      expect(zeroCustomerRes.status).toBe(201);
+      expect(zeroCustomerRes.body.data).toMatchObject({ rentalCount: 0, lastRentalDate: null });
+
+      // Literal wildcard check customers
+      const specialCustomerRes = await callApi('POST', '/api/customers', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+        body: { name: 'Andi_100% Outdoor', phone: '081100000001', guarantee: 'KTP' },
+      });
+      expect(specialCustomerRes.status).toBe(201);
+      const decoyCustomerRes = await callApi('POST', '/api/customers', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+        body: { name: 'Andi 2000 Outdoor', phone: '081100000002', guarantee: 'KTP' },
+      });
+      expect(decoyCustomerRes.status).toBe(201);
+
+      // Seed 50 extra customers so sort=rentals_desc spans 2 pages (55 total in Branch A)
+      await prisma.customer.createMany({
+        data: Array.from({ length: 50 }, (_, index) => ({
+          name: `Filler Customer ${index}`,
+          phone: `0819${String(index).padStart(8, '0')}`,
+          tenantId,
+          branchId: branchAId,
+        })),
+      });
+
+      const sharedPhone = '081277770002';
+      // Budi: 3 valid rentals (1 Returned + 2 Active) + 1 soft-deleted = 3
+      const budiRentals = [];
+      for (let i = 0; i < 4; i += 1) {
+        const res = await callApi('POST', '/api/rentals', {
+          token: ownerToken,
+          tenantId,
+          branchId: branchAId,
+          body: {
+            customer: { name: 'Budi Loyal', phone: '081277770001', guarantee: 'KTP' },
+            items: [{ id: itemAId, qty: 1 }],
+            duration: 1,
+            rentalStartAt: `2026-08-0${i + 1}T03:00:00.000Z`,
+          },
+        });
+        expect(res.status).toBe(201);
+        budiRentals.push(res.body.data.id);
+      }
+      // Return first rental (still counts as Returned)
+      expect((await callApi('POST', '/api/returns', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+        body: { rentalId: budiRentals[0], applyLateFee: false },
+      })).status).toBe(200);
+      // Soft-delete the 4th rental (must NOT count and must NOT set lastRentalDate to Aug 04)
+      expect((await callApi('POST', `/api/rentals/${budiRentals[3]}/delete-verify`, {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+        body: { password: ownerPassword },
+      })).status).toBe(200);
+      expect((await callApi('DELETE', `/api/rentals/${budiRentals[3]}`, {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+        body: { reason: 'Hapus transaksi batal', confirmationText: `HAPUS ${budiRentals[3]}` },
+      })).status).toBe(200);
+
+      // Siti in Branch A: 2 rentals (with sharedPhone), newest rental date is Aug 10 (newer than Budi's Aug 03)
+      for (const iso of ['2026-08-02T03:00:00.000Z', '2026-08-10T03:00:00.000Z']) {
+        expect((await callApi('POST', '/api/rentals', {
+          token: ownerToken,
+          tenantId,
+          branchId: branchAId,
+          body: {
+            customer: { name: 'Siti Loyal', phone: sharedPhone, guarantee: 'KTP' },
+            items: [{ id: itemAId, qty: 1 }],
+            duration: 1,
+            rentalStartAt: iso,
+          },
+        })).status).toBe(201);
+      }
+
+      // Andi_100% Outdoor: 1 rental
+      expect((await callApi('POST', '/api/rentals', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+        body: {
+          customer: { name: 'Andi_100% Outdoor', phone: '081100000001', guarantee: 'KTP' },
+          items: [{ id: itemAId, qty: 1 }],
+          duration: 1,
+          rentalStartAt: '2026-08-05T03:00:00.000Z',
+        },
+      })).status).toBe(201);
+
+      // Same phone in Branch B rents 4 times -> must stay isolated from Branch A
+      for (let i = 0; i < 4; i += 1) {
+        expect((await callApi('POST', '/api/rentals', {
+          token: ownerToken,
+          tenantId,
+          branchId: branchBId,
+          body: {
+            customer: { name: 'Siti Cabang B', phone: sharedPhone, guarantee: 'KTP' },
+            items: [{ id: itemBId, qty: 1 }],
+            duration: 1,
+            rentalStartAt: `2026-08-1${i + 1}T03:00:00.000Z`,
+          },
+        })).status).toBe(201);
+      }
+
+      // Verify sort=rentals_desc page 1 & page 2 (50 + 5 = 55 items, zero overlap)
+      const page1Desc = await callApi('GET', '/api/customers?page=1&limit=50&sort=rentals_desc', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+      });
+      const page2Desc = await callApi('GET', '/api/customers?page=2&limit=50&sort=rentals_desc', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+      });
+      expect(page1Desc.status).toBe(200);
+      expect(page1Desc.body.data.pagination).toMatchObject({ totalItems: 55, totalPages: 2 });
+      expect(page1Desc.body.data.items).toHaveLength(50);
+      expect(page2Desc.body.data.items).toHaveLength(5);
+      expect(new Set([
+        ...page1Desc.body.data.items.map((row) => row.id),
+        ...page2Desc.body.data.items.map((row) => row.id),
+      ]).size).toBe(55);
+
+      expect(page1Desc.body.data.items.slice(0, 4).map((row) => ({
+        name: row.name,
+        rentalCount: row.rentalCount,
+        lastRentalDate: row.lastRentalDate,
+      }))).toEqual([
+        { name: 'Budi Loyal', rentalCount: 3, lastRentalDate: '2026-08-03T03:00:00.000Z' },
+        { name: 'Siti Loyal', rentalCount: 2, lastRentalDate: '2026-08-10T03:00:00.000Z' },
+        { name: 'Andi_100% Outdoor', rentalCount: 1, lastRentalDate: '2026-08-05T03:00:00.000Z' },
+        expect.objectContaining({ rentalCount: 0, lastRentalDate: null }),
+      ]);
+
+      // Verify Branch B sees 4 rentals for Siti Cabang B
+      const branchBList = await callApi('GET', '/api/customers?sort=rentals_desc', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchBId,
+      });
+      expect(branchBList.body.data.items[0]).toMatchObject({
+        name: 'Siti Cabang B',
+        rentalCount: 4,
+      });
+
+      // Verify sort=last_rental_desc places Siti Loyal (Aug 10) ahead of Andi_100% (Aug 05) and Budi (Aug 03)
+      const byLastRental = await callApi('GET', '/api/customers?sort=last_rental_desc', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+      });
+      expect(byLastRental.body.data.items.slice(0, 3).map((row) => row.name)).toEqual([
+        'Siti Loyal',
+        'Andi_100% Outdoor',
+        'Budi Loyal',
+      ]);
+
+      // Verify PATCH and POST upsert preserve rentalCount/lastRentalDate even when phone is updated
+      const sitiCustomer = page1Desc.body.data.items[1];
+      const patchedSiti = await callApi('PATCH', `/api/customers/${sitiCustomer.id}`, {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+        body: { name: 'Siti Updated', phone: '081288889999', guarantee: 'KTP' },
+      });
+      expect(patchedSiti.status).toBe(200);
+      expect(patchedSiti.body.data).toMatchObject({
+        name: 'Siti Updated',
+        phone: '081288889999',
+        rentalCount: 2,
+        lastRentalDate: '2026-08-10T03:00:00.000Z',
+      });
+      const upsertedSiti = await callApi('POST', '/api/customers', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+        body: { name: 'Siti Upserted', phone: '081288889999', guarantee: 'SIM' },
+      });
+      expect(upsertedSiti.status).toBe(201);
+      expect(upsertedSiti.body.data).toMatchObject({
+        name: 'Siti Upserted',
+        rentalCount: 2,
+        lastRentalDate: '2026-08-10T03:00:00.000Z',
+      });
+
+      // Verify unknown sort falls back to recent ordering & literal % / _ search
+      const recentList = await callApi('GET', '/api/customers?sort=recent', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+      });
+      const unknownSortList = await callApi('GET', '/api/customers?sort=unexpected_sort', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+      });
+      expect(unknownSortList.body.data.items.map((row) => row.id)).toEqual(
+        recentList.body.data.items.map((row) => row.id),
+      );
+      expect(recentList.body.data.items[0].name).toBe('Siti Upserted');
+
+      const literalSearch = await callApi('GET', `/api/customers?q=${encodeURIComponent('_100%')}`, {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+      });
+      expect(literalSearch.status).toBe(200);
+      expect(literalSearch.body.data.items.map((row) => row.name)).toEqual(['Andi_100% Outdoor']);
+    } finally {
+      if (tenantId) {
+        const tenant = await prisma.tenant.findUnique({ where: { id: tenantId } });
+        if (tenant) await deleteTenantForPlatformAdmin(tenant.id, tenant.name);
+      }
+      if (ownerUserId) {
+        await prisma.user.deleteMany({ where: { id: ownerUserId } });
+      }
+    }
+  }, 90_000);
+});
