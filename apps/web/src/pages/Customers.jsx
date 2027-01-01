@@ -9,6 +9,26 @@ import {
 import { APP_CACHE_KEYS } from '../lib/appCache'
 
 const PAGE_SIZE = 50
+const SORT_OPTIONS = [
+    { value: 'recent', label: 'Terbaru Diubah' },
+    { value: 'rentals_desc', label: 'Sewa Terbanyak' },
+    { value: 'last_rental_desc', label: 'Terakhir Sewa' },
+]
+
+function formatLastRentalDate(value) {
+    if (!value) {
+        return '-'
+    }
+    const parsed = new Date(value)
+    if (Number.isNaN(parsed.getTime())) {
+        return '-'
+    }
+    return parsed.toLocaleDateString('id-ID', {
+        day: 'numeric',
+        month: 'short',
+        year: 'numeric',
+    })
+}
 
 const initialForm = {
     name: '',
@@ -27,6 +47,7 @@ const destructiveButtonClass = 'rounded-md border border-border bg-sidebar-bg px
 const Customers = ({ userId = '', tenantId = '', branchId = '' }) => {
     const [query, setQuery] = useState('')
     const [debouncedQuery, setDebouncedQuery] = useState('')
+    const [sort, setSort] = useState('recent')
     const [page, setPage] = useState(1)
     const [isSubmitting, setIsSubmitting] = useState(false)
     const [message, setMessage] = useState('')
@@ -43,15 +64,21 @@ const Customers = ({ userId = '', tenantId = '', branchId = '' }) => {
 
     const customerQuery = useSWR(
         userId && tenantId && branchId
-            ? APP_CACHE_KEYS.customers(userId, tenantId, branchId, debouncedQuery, page, PAGE_SIZE)
+            ? APP_CACHE_KEYS.customers(userId, tenantId, branchId, debouncedQuery, page, PAGE_SIZE, sort)
             : null,
-        ([, , , , searchValue, requestedPage, pageSize]) => fetchCustomers({
+        ([, , , , searchValue, requestedPage, pageSize, sortOrder]) => fetchCustomers({
             query: searchValue,
             page: requestedPage,
             limit: pageSize,
+            sort: sortOrder,
         }),
         { keepPreviousData: true },
     )
+
+    const handleSortChange = (nextSort) => {
+        setSort(nextSort)
+        setPage(1)
+    }
     const customers = customerQuery.data?.items || []
     const pagination = customerQuery.data?.pagination || {
         page,
@@ -127,7 +154,7 @@ const Customers = ({ userId = '', tenantId = '', branchId = '' }) => {
                 await customerQuery.mutate((current) => current ? ({
                     ...current,
                     items: current.items.map((customer) => (
-                        customer.id === editingCustomerId ? updated : customer
+                        customer.id === editingCustomerId ? { ...customer, ...updated } : customer
                     )),
                 }) : current, { revalidate: false })
                 setMessage('Data customer berhasil diperbarui.')
@@ -196,6 +223,19 @@ const Customers = ({ userId = '', tenantId = '', branchId = '' }) => {
                 </div>
 
                 <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-end">
+                    <label className="flex min-h-10 items-center gap-2 rounded-md border border-border bg-white px-3 text-sm text-text-muted">
+                        <span className="shrink-0">Urutkan:</span>
+                        <select
+                            aria-label="Urutkan customer"
+                            className="cursor-pointer bg-transparent font-medium text-text-main outline-none"
+                            value={sort}
+                            onChange={(event) => handleSortChange(event.target.value)}
+                        >
+                            {SORT_OPTIONS.map((option) => (
+                                <option key={option.value} value={option.value}>{option.label}</option>
+                            ))}
+                        </select>
+                    </label>
                     <div className="flex min-h-10 items-center justify-between gap-2 rounded-md border border-border bg-bg-main px-3 text-sm text-text-muted sm:min-w-[130px]">
                         <span>Total hasil:</span>
                         <span className="font-semibold text-text-main">{totalCustomers}</span>
@@ -237,34 +277,44 @@ const Customers = ({ userId = '', tenantId = '', branchId = '' }) => {
                         ) : (
                             <>
                                 <div className="custom-scrollbar min-h-0 flex-1 space-y-3 overflow-y-auto p-3 md:hidden">
-                                    {customers.map((customer) => (
-                                        <article key={customer.id} className="rounded-md border border-border bg-sidebar-bg p-4">
-                                            <p className="font-semibold text-text-main">{customer.name}</p>
-                                            <p className="mt-1 text-sm text-text-main">{customer.phone}</p>
-                                            <p className="mt-1 text-xs text-text-muted">Alamat: {customer.address || '-'}</p>
-                                            <p className="mt-1 text-xs text-text-muted">Jaminan: {customer.guarantee}</p>
-                                            <p className="mt-1 text-xs text-text-muted">No Identitas: {customer.idNumber || '-'}</p>
-                                            <p className="mt-2 text-xs text-text-muted">Update: {new Date(customer.updatedAt).toLocaleString('id-ID')}</p>
-                                            <div className="mt-3 flex gap-2">
-                                                <button
-                                                    className={secondaryButtonClass}
-                                                    onClick={() => openEditModal(customer)}
-                                                >
-                                                    Edit
-                                                </button>
-                                                <button
-                                                    className={destructiveButtonClass}
-                                                    onClick={() => handleDelete(customer)}
-                                                >
-                                                    Hapus
-                                                </button>
-                                            </div>
-                                        </article>
-                                    ))}
+                                    {customers.map((customer) => {
+                                        const rentalCount = Number(customer.rentalCount || 0)
+                                        const rentalBadgeClass = rentalCount > 0
+                                            ? 'inline-flex shrink-0 items-center rounded-full border border-accent/30 bg-accent/10 px-2.5 py-0.5 text-xs font-semibold text-accent'
+                                            : 'inline-flex shrink-0 items-center rounded-full border border-border bg-bg-main px-2.5 py-0.5 text-xs font-medium text-text-muted'
+                                        return (
+                                            <article key={customer.id} className="rounded-md border border-border bg-sidebar-bg p-4">
+                                                <div className="flex items-start justify-between gap-2">
+                                                    <p className="font-semibold text-text-main">{customer.name}</p>
+                                                    <span className={rentalBadgeClass}>{rentalCount}x sewa</span>
+                                                </div>
+                                                <p className="mt-1 text-sm text-text-main">{customer.phone}</p>
+                                                <p className="mt-1 text-xs text-text-muted">Terakhir Sewa: {formatLastRentalDate(customer.lastRentalDate)}</p>
+                                                <p className="mt-1 text-xs text-text-muted">Alamat: {customer.address || '-'}</p>
+                                                <p className="mt-1 text-xs text-text-muted">Jaminan: {customer.guarantee}</p>
+                                                <p className="mt-1 text-xs text-text-muted">No Identitas: {customer.idNumber || '-'}</p>
+                                                <p className="mt-2 text-xs text-text-muted">Update: {new Date(customer.updatedAt).toLocaleString('id-ID')}</p>
+                                                <div className="mt-3 flex gap-2">
+                                                    <button
+                                                        className={secondaryButtonClass}
+                                                        onClick={() => openEditModal(customer)}
+                                                    >
+                                                        Edit
+                                                    </button>
+                                                    <button
+                                                        className={destructiveButtonClass}
+                                                        onClick={() => handleDelete(customer)}
+                                                    >
+                                                        Hapus
+                                                    </button>
+                                                </div>
+                                            </article>
+                                        )
+                                    })}
                                 </div>
 
                                 <div data-testid="customer-table-scroll" className="custom-scrollbar hidden min-h-0 flex-1 overflow-x-auto overflow-y-auto md:block">
-                                    <table className="w-full min-w-[980px] border-collapse">
+                                    <table className="w-full min-w-[1060px] border-collapse">
                                         <thead data-testid="customer-table-head" className="sticky top-0 z-10 bg-sidebar-bg">
                                             <tr>
                                                 <th className="border-b border-border p-3 text-left text-xs uppercase tracking-wider text-text-muted">Nama</th>
@@ -272,37 +322,49 @@ const Customers = ({ userId = '', tenantId = '', branchId = '' }) => {
                                                 <th className="border-b border-border p-3 text-left text-xs uppercase tracking-wider text-text-muted">Alamat</th>
                                                 <th className="border-b border-border p-3 text-left text-xs uppercase tracking-wider text-text-muted">Jaminan</th>
                                                 <th className="border-b border-border p-3 text-left text-xs uppercase tracking-wider text-text-muted">No Identitas</th>
+                                                <th className="border-b border-border p-3 text-left text-xs uppercase tracking-wider text-text-muted">Total Sewa</th>
+                                                <th className="border-b border-border p-3 text-left text-xs uppercase tracking-wider text-text-muted">Terakhir Sewa</th>
                                                 <th className="border-b border-border p-3 text-left text-xs uppercase tracking-wider text-text-muted">Terakhir Update</th>
                                                 <th className="border-b border-border p-3 text-right text-xs uppercase tracking-wider text-text-muted">Aksi</th>
                                             </tr>
                                         </thead>
                                         <tbody>
-                                            {customers.map((customer) => (
-                                                <tr key={customer.id} className="hover:bg-surface-hover">
-                                                    <td className="border-b border-border p-3 font-medium text-text-main">{customer.name}</td>
-                                                    <td className="border-b border-border p-3 text-text-main">{customer.phone}</td>
-                                                    <td className="border-b border-border p-3 text-text-muted">{customer.address || '-'}</td>
-                                                    <td className="border-b border-border p-3 text-text-muted">{customer.guarantee}</td>
-                                                    <td className="border-b border-border p-3 text-text-muted">{customer.idNumber || '-'}</td>
-                                                    <td className="border-b border-border p-3 text-sm text-text-muted">{new Date(customer.updatedAt).toLocaleString('id-ID')}</td>
-                                                    <td className="border-b border-border p-3">
-                                                        <div className="flex justify-end gap-2">
-                                                            <button
-                                                                className={secondaryButtonClass}
-                                                                onClick={() => openEditModal(customer)}
-                                                            >
-                                                                Edit
-                                                            </button>
-                                                            <button
-                                                                className={destructiveButtonClass}
-                                                                onClick={() => handleDelete(customer)}
-                                                            >
-                                                                Hapus
-                                                            </button>
-                                                        </div>
-                                                    </td>
-                                                </tr>
-                                            ))}
+                                            {customers.map((customer) => {
+                                                const rentalCount = Number(customer.rentalCount || 0)
+                                                const rentalBadgeClass = rentalCount > 0
+                                                    ? 'inline-flex items-center rounded-full border border-accent/30 bg-accent/10 px-2.5 py-0.5 text-xs font-semibold text-accent'
+                                                    : 'inline-flex items-center rounded-full border border-border bg-bg-main px-2.5 py-0.5 text-xs font-medium text-text-muted'
+                                                return (
+                                                    <tr key={customer.id} className="hover:bg-surface-hover">
+                                                        <td className="border-b border-border p-3 font-medium text-text-main">{customer.name}</td>
+                                                        <td className="border-b border-border p-3 text-text-main">{customer.phone}</td>
+                                                        <td className="border-b border-border p-3 text-text-muted">{customer.address || '-'}</td>
+                                                        <td className="border-b border-border p-3 text-text-muted">{customer.guarantee}</td>
+                                                        <td className="border-b border-border p-3 text-text-muted">{customer.idNumber || '-'}</td>
+                                                        <td className="border-b border-border p-3">
+                                                            <span className={rentalBadgeClass}>{rentalCount}x sewa</span>
+                                                        </td>
+                                                        <td className="border-b border-border p-3 text-sm text-text-muted">{formatLastRentalDate(customer.lastRentalDate)}</td>
+                                                        <td className="border-b border-border p-3 text-sm text-text-muted">{new Date(customer.updatedAt).toLocaleString('id-ID')}</td>
+                                                        <td className="border-b border-border p-3">
+                                                            <div className="flex justify-end gap-2">
+                                                                <button
+                                                                    className={secondaryButtonClass}
+                                                                    onClick={() => openEditModal(customer)}
+                                                                >
+                                                                    Edit
+                                                                </button>
+                                                                <button
+                                                                    className={destructiveButtonClass}
+                                                                    onClick={() => handleDelete(customer)}
+                                                                >
+                                                                    Hapus
+                                                                </button>
+                                                            </div>
+                                                        </td>
+                                                    </tr>
+                                                )
+                                            })}
                                         </tbody>
                                     </table>
                                 </div>

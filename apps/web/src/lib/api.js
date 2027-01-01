@@ -370,11 +370,15 @@ export function fetchCategories() {
   return request('/api/categories', {}, { auth: true });
 }
 
-export function fetchCustomers({ query = '', page = 1, limit = 50 } = {}) {
+export function fetchCustomers({ query = '', page = 1, limit = 50, sort = 'recent' } = {}) {
   const params = new URLSearchParams();
+  const normalizedSort = String(sort || 'recent').trim().toLowerCase();
   if (String(query).trim()) params.set('q', String(query).trim());
   params.set('page', String(page));
   params.set('limit', String(limit));
+  if (normalizedSort && normalizedSort !== 'recent') {
+    params.set('sort', normalizedSort);
+  }
   return request(`/api/customers?${params.toString()}`, {}, { auth: true }).then((result) => ({
     items: Array.isArray(result?.items) ? result.items : [],
     pagination: {

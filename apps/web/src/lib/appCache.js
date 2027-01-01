@@ -78,7 +78,7 @@ export const APP_CACHE_KEYS = {
   tenantSettings: (userId, tenantId, branchId) => createBranchKey('app/tenant-settings', userId, tenantId, branchId),
   branchSettings: (userId, tenantId, branchId) => createBranchKey('app/branch-settings', userId, tenantId, branchId),
   subscription: (userId, tenantId, branchId) => createBranchKey('app/subscription', userId, tenantId, branchId),
-  customers: (userId, tenantId, branchId, query = '', page = 1, pageSize = 50) => createBranchKey(
+  customers: (userId, tenantId, branchId, query = '', page = 1, pageSize = 50, sort = 'recent') => createBranchKey(
     'app/customers',
     userId,
     tenantId,
@@ -86,6 +86,7 @@ export const APP_CACHE_KEYS = {
     normalizeCacheScopeValue(query).toLowerCase(),
     Number(page),
     Number(pageSize),
+    normalizeCacheScopeValue(sort).toLowerCase() || 'recent',
   ),
   users: (userId) => createIdentityKey('app/users', userId),
   tenantUsers: (userId, tenantId, branchId) => createBranchKey('app/tenant-users', userId, tenantId, branchId),
@@ -110,6 +111,7 @@ const RENTAL_MUTATION_NAMESPACES = new Set([
   'app/rental-history',
   'app/dashboard',
   'app/financial-recap',
+  'app/customers',
 ])
 
 function isScopedMutationKeyForNamespaces(key, namespaces, userId, tenantId, branchId) {

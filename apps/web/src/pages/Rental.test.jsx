@@ -253,9 +253,21 @@ describe('Rental page item picker', () => {
           address: 'Jl. Merapi No. 7',
           guarantee: 'SIM',
           idNumber: '123456789',
+          rentalCount: 14,
+          lastRentalDate: '2026-08-01T00:00:00.000Z',
+        },
+        {
+          id: 'customer-2',
+          name: 'Ayu Baru',
+          phone: '08129999000',
+          address: '',
+          guarantee: 'KTP',
+          idNumber: '',
+          rentalCount: 0,
+          lastRentalDate: null,
         },
       ],
-      pagination: { page: 1, pageSize: 20, totalItems: 1, totalPages: 1 },
+      pagination: { page: 1, pageSize: 20, totalItems: 2, totalPages: 1 },
     });
 
     renderRental();
@@ -271,6 +283,8 @@ describe('Rental page item picker', () => {
       limit: 20,
     }));
     const matchingCustomers = await screen.findAllByRole('button', { name: /ayu pratiwi/i });
+    expect(screen.getAllByText('14x sewa').length).toBeGreaterThan(0);
+    expect(screen.queryByText('0x sewa')).not.toBeInTheDocument();
     fireEvent.click(matchingCustomers[0]);
 
     expect(nameInputs[0]).toHaveValue('Ayu Pratiwi');

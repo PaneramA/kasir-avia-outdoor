@@ -1119,19 +1119,29 @@ const Rental = ({
                 )}
                 {customerSuggestions.length > 0 && (
                     <div className="absolute left-0 right-0 z-20 mt-2 max-h-52 overflow-y-auto rounded-md border border-[#d7ded9] bg-white">
-                        {customerSuggestions.map((suggestion) => (
-                            <button
-                                key={suggestion.id}
-                                type="button"
-                                className="w-full text-left px-3 py-2 border-b border-border/40 last:border-b-0 hover:bg-surface-hover"
-                                onClick={() => handlePickCustomer(suggestion)}
-                            >
-                                <span className="block text-sm text-text-main font-medium">{suggestion.name}</span>
-                                <span className="block text-xs text-text-muted">
-                                    {suggestion.phone}{suggestion.idNumber ? ` • ${suggestion.idNumber}` : ''}
-                                </span>
-                            </button>
-                        ))}
+                        {customerSuggestions.map((suggestion) => {
+                            const rentalCount = Number(suggestion.rentalCount || 0);
+                            return (
+                                <button
+                                    key={suggestion.id}
+                                    type="button"
+                                    className="w-full text-left px-3 py-2 border-b border-border/40 last:border-b-0 hover:bg-surface-hover"
+                                    onClick={() => handlePickCustomer(suggestion)}
+                                >
+                                    <div className="flex items-center justify-between gap-2">
+                                        <span className="truncate text-sm text-text-main font-medium">{suggestion.name}</span>
+                                        {rentalCount > 0 && (
+                                            <span className="shrink-0 rounded-full border border-accent/30 bg-accent/10 px-2 py-0.5 text-[0.7rem] font-semibold text-accent">
+                                                {rentalCount}x sewa
+                                            </span>
+                                        )}
+                                    </div>
+                                    <span className="block text-xs text-text-muted">
+                                        {suggestion.phone}{suggestion.idNumber ? ` • ${suggestion.idNumber}` : ''}
+                                    </span>
+                                </button>
+                            );
+                        })}
                     </div>
                 )}
                 {customerErrors.name && <p id={nameErrorId} className="mt-1 text-xs text-[#e74c3c]">{customerErrors.name}</p>}
