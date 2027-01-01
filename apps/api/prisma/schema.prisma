@@ -230,6 +230,7 @@ model Rental {
   @@index([customerId])
   @@index([tenantId, branchId])
   @@index([tenantId, branchId, deletedAt, date])
+  @@index([tenantId, branchId, deletedAt, customerId])
   @@index([deletedAt])
   @@index([deletedByUserId])
 }
