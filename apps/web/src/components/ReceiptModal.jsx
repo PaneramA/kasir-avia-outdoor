@@ -95,7 +95,19 @@ const ReceiptModal = ({
                 </div>
 
                 <div className="mt-4 rounded-md border border-accent bg-card-bg p-3">
-                    <div className="flex items-center justify-between gap-3 text-sm text-text-main">
+                    {receiptModel.discountAmount > 0 && (
+                        <>
+                            <div className="flex items-center justify-between gap-3 text-sm text-text-main">
+                                <span>Subtotal Item</span>
+                                <span>{formatCurrency(receiptModel.itemsSubtotal)}</span>
+                            </div>
+                            <div className="mt-2 flex items-center justify-between gap-3 text-sm text-[#c0392b]">
+                                <span>{receiptModel.discountLabel}</span>
+                                <span>-{formatCurrency(receiptModel.discountAmount)}</span>
+                            </div>
+                        </>
+                    )}
+                    <div className={`${receiptModel.discountAmount > 0 ? 'mt-2 ' : ''}flex items-center justify-between gap-3 text-sm text-text-main`}>
                         <span className="font-semibold">Subtotal Sewa</span>
                         <span>{formatCurrency(receiptModel.baseSubtotal)}</span>
                     </div>

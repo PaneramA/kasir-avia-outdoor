@@ -200,7 +200,11 @@ model Rental {
   guaranteeOther String?
   idNumber       String?
   identityCardHeld Boolean      @default(true)
-  duration       Int
+  duration       Float
+  subtotal       Int?
+  discountType   String        @default("NOMINAL")
+  discountValue  Float         @default(0)
+  discountAmount Int           @default(0)
   total          Int
   paymentStatus  String        @default("LUNAS")
   paymentMethod  String        @default("TUNAI")
@@ -360,7 +364,7 @@ model Customer {
   updatedAt      DateTime @updatedAt
   rentals        Rental[]
 
-  @@unique([tenantId, phone])
+  @@unique([tenantId, branchId, phone])
   @@index([tenantId, branchId])
   @@index([tenantId, branchId, updatedAt])
 }

@@ -417,6 +417,115 @@ export async function runTenantAccessSmoke() {
     });
     assert(updatedBySuperuser.role === 'admin', 'Superuser should be able to transfer owner authority');
 
+    const globalAdminCashier = await prisma.user.create({
+      data: {
+        username: `smoke-global-admin-${suffix}`,
+        passwordHash: 'smoke',
+        role: 'admin',
+      },
+    });
+    ids.users.push(globalAdminCashier.id);
+
+    const globalAdminMembership = await prisma.userMembership.create({
+      data: {
+        userId: globalAdminCashier.id,
+        tenantId: tenantA.id,
+        role: 'kasir',
+        status: 'active',
+      },
+    });
+    ids.memberships.push(globalAdminMembership.id);
+
+    const globalAdminNoBranchError = await captureError(() => resolveTenantBranchContextForUser({
+      userId: globalAdminCashier.id,
+      role: 'admin',
+      requestedTenantId: tenantA.id,
+      requestedBranchId: branchA.id,
+    }));
+    assert(
+      globalAdminNoBranchError === 'Branch access is required',
+      'Global admin with cashier membership must require branch access',
+    );
+
+    await prisma.userBranchAccess.create({
+      data: {
+        userId: globalAdminCashier.id,
+        branchId: branchA.id,
+        role: 'kasir',
+      },
+    });
+    const globalAdminContext = await resolveTenantBranchContextForUser({
+      userId: globalAdminCashier.id,
+      role: 'admin',
+      requestedTenantId: tenantA.id,
+      requestedBranchId: branchA.id,
+    });
+    assert(
+      globalAdminContext.membershipRole === 'kasir',
+      'Global admin must keep tenant membership role instead of forced admin privilege',
+    );
+
+    await prisma.tenantSubscription.update({
+      where: { tenantId: tenantA.id },
+      data: { status: 'suspended' },
+    });
+    const globalAdminSuspendedSubError = await captureError(() => resolveTenantBranchContextForUser({
+      userId: globalAdminCashier.id,
+      role: 'admin',
+      requestedTenantId: tenantA.id,
+      requestedBranchId: branchA.id,
+    }));
+    assert(
+      globalAdminSuspendedSubError.toLowerCase().includes('subscription'),
+      'Global admin must be blocked when tenant subscription is suspended',
+    );
+    await prisma.tenantSubscription.update({
+      where: { tenantId: tenantA.id },
+      data: { status: 'active' },
+    });
+
+    const branchlessTenant = await prisma.tenant.create({
+      data: {
+        slug: `smoke-branchless-${suffix}`,
+        name: `Smoke Branchless ${suffix}`,
+        status: 'active',
+      },
+    });
+    ids.tenants.push(branchlessTenant.id);
+    const branchlessOwnerMembership = await prisma.userMembership.create({
+      data: {
+        userId: ownerUser.id,
+        tenantId: branchlessTenant.id,
+        role: 'owner',
+        status: 'active',
+      },
+    });
+    ids.memberships.push(branchlessOwnerMembership.id);
+
+    const optionalBranchContext = await resolveTenantBranchContextForUser({
+      userId: ownerUser.id,
+      role: 'kasir',
+      requestedTenantId: branchlessTenant.id,
+      requestedBranchId: '',
+      requireBranch: false,
+    });
+    assert(
+      optionalBranchContext.tenantId === branchlessTenant.id && optionalBranchContext.branchId === '',
+      'requireBranch=false must resolve active tenant without active branches',
+    );
+
+    const strictBranchError = await captureError(() => resolveTenantBranchContextForUser({
+      userId: ownerUser.id,
+      role: 'kasir',
+      requestedTenantId: branchlessTenant.id,
+      requestedBranchId: '',
+      requireBranch: true,
+    }));
+    assert(
+      strictBranchError === 'Branch not found',
+      'requireBranch=true must still require an active branch',
+    );
+
     const deletedTenant = await deleteTenantForPlatformAdmin(tenantB.id, tenantB.name);
     assert(deletedTenant.id === tenantB.id, 'Platform admin deletion should return deleted tenant');
 

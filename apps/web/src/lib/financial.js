@@ -408,6 +408,8 @@ export function getFinancialRecap(rentals, { startDate = '', endDate = '', finan
       monthBucket.set(monthKey, monthCurrent)
     }
 
+    const rawDuration = Number(rental?.duration)
+    const safeDuration = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : 1
     const items = Array.isArray(rental?.items) ? rental.items : []
     items.forEach((item) => {
       const itemName = String(item?.name || '').trim() || 'Tanpa Nama'
@@ -424,7 +426,7 @@ export function getFinancialRecap(rentals, { startDate = '', endDate = '', finan
         estimatedRevenue: 0,
       }
       currentItem.qty += safeQty
-      currentItem.estimatedRevenue += (safePrice * safeQty)
+      currentItem.estimatedRevenue += Math.round(safePrice * safeQty * safeDuration)
       itemBucket.set(key, currentItem)
     })
   })
@@ -477,4 +479,14 @@ export function toDateInputValue(dateValue) {
   }
 
   return `${parsed.year}-${String(parsed.month).padStart(2, '0')}-${String(parsed.day).padStart(2, '0')}`
+}
+
+const CSV_FORMULA_PREFIX_PATTERN = /^[=+\-@\t\r]/
+
+export function escapeCsvCell(value) {
+  const rawText = String(value ?? '')
+  const safeText = CSV_FORMULA_PREFIX_PATTERN.test(rawText) ? `'${rawText}` : rawText
+  return safeText.includes(',') || safeText.includes('"') || safeText.includes('\n') || safeText.includes('\r')
+    ? `"${safeText.replace(/"/g, '""')}"`
+    : safeText
 }

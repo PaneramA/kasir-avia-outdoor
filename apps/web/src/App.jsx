@@ -91,6 +91,13 @@ function resolveEffectiveReceiptProfile(tenantSettings, branchSettings) {
   }
 }
 
+function isRentalAndInventoryMutationKeyForScope(key, userId, tenantId, branchId) {
+  return (
+    isInventoryMutationKeyForScope(key, userId, tenantId, branchId)
+    || isRentalMutationKeyForScope(key, userId, tenantId, branchId)
+  )
+}
+
 function PageLoader() {
   return <div className="py-10 text-center text-sm text-text-muted">Memuat halaman...</div>
 }
@@ -498,7 +505,7 @@ function App() {
         setErrorMessage(getErrorMessage(error))
       })
       void mutateCache(
-        (key) => isInventoryMutationKeyForScope(key, currentUserId, activeTenantId, activeBranchId),
+        (key) => isRentalAndInventoryMutationKeyForScope(key, currentUserId, activeTenantId, activeBranchId),
         undefined,
         { revalidate: true },
       )
@@ -553,7 +560,7 @@ function App() {
         setErrorMessage(getErrorMessage(error))
       })
       void mutateCache(
-        (key) => isInventoryMutationKeyForScope(key, currentUserId, activeTenantId, activeBranchId),
+        (key) => isRentalAndInventoryMutationKeyForScope(key, currentUserId, activeTenantId, activeBranchId),
         undefined,
         { revalidate: true },
       )
@@ -592,10 +599,7 @@ function App() {
         setErrorMessage(getErrorMessage(error))
       })
       void mutateCache(
-        (key) => (
-          isInventoryMutationKeyForScope(key, currentUserId, activeTenantId, activeBranchId)
-          || isRentalMutationKeyForScope(key, currentUserId, activeTenantId, activeBranchId)
-        ),
+        (key) => isRentalAndInventoryMutationKeyForScope(key, currentUserId, activeTenantId, activeBranchId),
         undefined,
         { revalidate: true },
       )
@@ -614,10 +618,17 @@ function App() {
     async (rentalId, payload) => {
       const deleted = await deleteRentalByAdminApi(rentalId, payload)
       await rentalQuery.mutate((current = []) => current.filter((rental) => rental.id !== rentalId), { revalidate: false })
-      void rentalQuery.mutate()
+      void Promise.all([itemQuery.mutate(), rentalQuery.mutate()]).catch((error) => {
+        setErrorMessage(getErrorMessage(error))
+      })
+      void mutateCache(
+        (key) => isRentalAndInventoryMutationKeyForScope(key, currentUserId, activeTenantId, activeBranchId),
+        undefined,
+        { revalidate: true },
+      )
       return deleted
     },
-    [rentalQuery],
+    [activeBranchId, activeTenantId, currentUserId, getErrorMessage, itemQuery, mutateCache, rentalQuery],
   )
 
   const handleUpdateTenantSettings = useCallback(
@@ -835,6 +846,7 @@ function App() {
                   userId={currentUserId}
                   tenantId={activeTenantId}
                   branchId={activeBranchId}
+                  tenantSettings={tenantSettings}
                   onProcessReturn={handleProcessReturn}
                   onRecordPayment={handleRecordRentalPayment}
                   onUpdateRental={handleUpdateRental}
@@ -864,9 +876,11 @@ function App() {
                 <History
                   currentUser={currentUser}
                   tenantId={activeTenantId}
+                  activeTenantRole={activeTenant?.membershipRole || ''}
                   branchId={activeBranchId}
                   inventory={inventory}
                   categories={categories}
+                  tenantSettings={tenantSettings}
                   onUpdateRental={handleUpdateRental}
                   onRecordPayment={handleRecordRentalPayment}
                   onVerifyRentalDelete={handleVerifyRentalDelete}

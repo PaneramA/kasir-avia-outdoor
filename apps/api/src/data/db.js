@@ -3,15 +3,23 @@ import { prisma } from './prisma.js';
 import { hashPassword, verifyPassword } from '../auth/password.js';
 import { assertTenantManager } from '../auth/authorization.js';
 import {
-  canAccessAllTenantBranches,
   isActiveStatus,
 } from './accessPolicy.js';
 import {
   calculateBillableLateDays,
   calculateRentalDurationFromRange,
   deriveRentalAccounting,
+  calculateRentalPricing,
+  normalizeHalfDayDuration,
   resolveRentalDayPolicy,
 } from './rentalAccounting.js';
+
+const RENTAL_RELATIONS_INCLUDE = {
+  customer: { select: { address: true } },
+  items: true,
+  payments: { orderBy: { paidAt: 'asc' } },
+  charges: { orderBy: { chargedAt: 'asc' } },
+};
 
 const DEFAULT_CATEGORIES = ['Tenda', 'Carrier', 'Alat Masak', 'Lainnya'];
 const USER_ROLES = new Set(['admin', 'superuser', 'kasir']);
@@ -241,6 +249,12 @@ function getRentalAccountingState(rental) {
 
 function toRentalDto(rental) {
   const { payments, charges, accounting } = getRentalAccountingState(rental);
+  const subtotal = rental.subtotal ?? (rental.total + (Number(rental.discountAmount) || 0));
+  const discount = {
+    type: rental.discountType || 'NOMINAL',
+    value: Number(rental.discountValue || 0),
+    amount: Number(rental.discountAmount || 0),
+  };
 
   return {
     id: rental.id,
@@ -248,6 +262,7 @@ function toRentalDto(rental) {
     customer: {
       name: rental.customerName,
       phone: rental.customerPhone,
+      address: rental.customer?.address || '',
       guarantee: rental.guarantee,
       guaranteeOther: rental.guaranteeOther || '',
       idNumber: rental.idNumber || '',
@@ -261,7 +276,9 @@ function toRentalDto(rental) {
       qty: item.qty,
       notes: item.notes || '',
     })),
-    duration: rental.duration,
+    duration: Number(rental.duration),
+    subtotal,
+    discount,
     total: rental.total,
     payment: {
       status: accounting.paymentStatus,
@@ -1234,9 +1251,7 @@ export async function listRentals({ status } = {}, context) {
 
   const rentals = await prisma.rental.findMany({
     where,
-    include: {
-      items: true,
-    },
+    include: RENTAL_RELATIONS_INCLUDE,
     orderBy: { date: 'asc' },
   });
 
@@ -1269,21 +1284,28 @@ export async function listRentalCalendar({ startDate, endDate, search, status } 
   const paymentFilter = normalizedStatus === 'unpaid'
     ? { paymentStatus: { in: ['BELUM_BAYAR', 'SEBAGIAN'] } }
     : {};
+  const rangeConditions = [
+    { date: { lte: endAt } },
+    {
+      OR: [
+        { plannedReturnDate: { gte: startAt } },
+        { plannedReturnDate: null, date: { gte: startAt } },
+      ],
+    },
+  ];
   const where = withTenantBranchScope({
     deletedAt: null,
     status: 'Active',
-    plannedReturnDate: { gte: startAt, lte: endAt },
-    ...searchFilter,
+    AND: [
+      ...rangeConditions,
+      ...(normalizedSearch ? [searchFilter] : []),
+    ],
     ...paymentFilter,
   }, context, { includeBranchNull: false });
 
   const rentals = await prisma.rental.findMany({
     where,
-    include: {
-      items: true,
-      payments: true,
-      charges: true,
-    },
+    include: RENTAL_RELATIONS_INCLUDE,
     orderBy: [{ plannedReturnDate: 'asc' }, { id: 'desc' }],
   });
 
@@ -1399,7 +1421,7 @@ export async function getDashboardSummary({ recentStatus } = {}, context) {
     }),
     prisma.rental.findMany({
       where: recentWhere,
-      include: { items: true },
+      include: RENTAL_RELATIONS_INCLUDE,
       take: 5,
       orderBy: normalizedRecentStatus === 'active'
         ? [{ plannedReturnDate: 'asc' }, { id: 'desc' }]
@@ -1440,6 +1462,7 @@ async function getFinancialRecapSummary({ startDate, endDate } = {}, context) {
   }, context, { includeBranchNull: false });
   const tenantRentalWhere = withTenantBranchScope({ deletedAt: null }, context, { includeBranchNull: false });
   const paymentPeriodWhere = withTenantBranchScope({
+    rental: { deletedAt: null },
     ...(Object.keys(date).length > 0 ? { paidAt: date } : {}),
   }, context, { includeBranchNull: false });
   const rentalPaymentsWhere = withTenantBranchScope({ rental: where }, context, { includeBranchNull: false });
@@ -1564,7 +1587,8 @@ async function getFinancialRecapSummary({ startDate, endDate } = {}, context) {
     };
     const qty = Math.max(0, Number(item.qty || 0));
     bucket.qty += qty;
-    bucket.estimatedRevenue += Math.max(0, Number(item.price || 0)) * qty * Math.max(1, Number(item.rental?.duration || 1));
+    const durationMultiplier = Math.max(0.5, Number(item.rental?.duration || 1));
+    bucket.estimatedRevenue += Math.round(Math.max(0, Number(item.price || 0)) * qty * durationMultiplier);
     itemBuckets.set(key, bucket);
   }
 
@@ -1610,7 +1634,7 @@ export async function getFinancialRecapPage({ startDate, endDate, cursor, limit 
       where,
       ...(cursor ? { cursor: { id: String(cursor) }, skip: 1 } : {}),
       take: pageSize + 1,
-      include: { items: true },
+      include: RENTAL_RELATIONS_INCLUDE,
       orderBy: [{ date: 'desc' }, { id: 'desc' }],
     }),
     cursor ? Promise.resolve(null) : getFinancialRecapSummary({ startDate, endDate }, context),
@@ -1828,7 +1852,7 @@ export async function listRentalHistoryPage({
     where,
     ...(cursor ? { cursor: { id: String(cursor) }, skip: 1 } : {}),
     take: pageSize + 1,
-    include: { items: true },
+    include: RENTAL_RELATIONS_INCLUDE,
     orderBy: [{ date: 'desc' }, { id: 'desc' }],
   });
 
@@ -1869,11 +1893,8 @@ export async function listRentalHistoryPage({
   };
 }
 
-export async function createRental(payload, context) {
-  const tenantId = requireTenantId(context);
-  const branchId = requireBranchId(context);
-  const actorUserId = String(context?.actorUserId || '').trim() || null;
-  const customer = payload?.customer || {};
+function parseCustomerInput(customerInput, { requireGuaranteeOther = false } = {}) {
+  const customer = customerInput || {};
   const customerName = String(customer.name || '').trim();
   const customerPhone = String(customer.phone || '').trim();
   const customerAddress = String(customer.address || '').trim();
@@ -1883,11 +1904,6 @@ export async function createRental(payload, context) {
   const hasExplicitIdNumber = rawIdNumber !== '' && rawIdNumber !== '0';
   const customerIdNumber = hasExplicitIdNumber ? rawIdNumber : null;
   const rentalIdNumber = hasExplicitIdNumber ? rawIdNumber : `RNDM-${Math.floor(100000 + Math.random() * 900000)}`;
-  const identityCardHeld = payload?.identityCardHeld !== false;
-  const items = Array.isArray(payload?.items) ? payload.items : [];
-  const startAtInput = parseIsoDate(payload?.rentalStartAt, 'rentalStartAt');
-  const endAtInput = parseIsoDate(payload?.rentalEndAt, 'rentalEndAt');
-  const legacyDurationInput = Number(payload?.duration);
 
   if (!customerName) {
     throw new Error('Customer name is required');
@@ -1897,165 +1913,226 @@ export async function createRental(payload, context) {
     throw new Error('Customer phone is required');
   }
 
+  if (requireGuaranteeOther && guarantee === 'Lainnya' && !guaranteeOther) {
+    throw new Error('guaranteeOther is required when guarantee is Lainnya');
+  }
+
+  return {
+    customerName,
+    customerPhone,
+    customerAddress,
+    guarantee,
+    guaranteeOther,
+    customerIdNumber,
+    rentalIdNumber,
+  };
+}
+
+async function upsertBranchCustomer(client, {
+  tenantId,
+  branchId,
+  parsedCustomer,
+  clearEmptyIdNumber = false,
+}) {
+  const scopedWhere = withTenantBranchScope(
+    { phone: parsedCustomer.customerPhone },
+    { tenantId, branchId },
+    { includeBranchNull: false },
+  );
+  const existingCustomer = await client.customer.findFirst({
+    where: scopedWhere,
+    orderBy: { createdAt: 'asc' },
+  });
+
+  const idNumberUpdate = clearEmptyIdNumber
+    ? { idNumber: parsedCustomer.customerIdNumber }
+    : (parsedCustomer.customerIdNumber ? { idNumber: parsedCustomer.customerIdNumber } : {});
+
+  if (existingCustomer) {
+    return client.customer.update({
+      where: { id: existingCustomer.id },
+      data: {
+        name: parsedCustomer.customerName,
+        ...(parsedCustomer.customerAddress ? { address: parsedCustomer.customerAddress } : {}),
+        guarantee: parsedCustomer.guarantee,
+        guaranteeOther: parsedCustomer.guaranteeOther,
+        ...idNumberUpdate,
+        tenantId,
+        branchId,
+      },
+    });
+  }
+
+  return client.customer.create({
+    data: {
+      name: parsedCustomer.customerName,
+      phone: parsedCustomer.customerPhone,
+      ...(clearEmptyIdNumber
+        ? { address: parsedCustomer.customerAddress }
+        : (parsedCustomer.customerAddress ? { address: parsedCustomer.customerAddress } : {})),
+      guarantee: parsedCustomer.guarantee,
+      guaranteeOther: parsedCustomer.guaranteeOther,
+      ...(parsedCustomer.customerIdNumber ? { idNumber: parsedCustomer.customerIdNumber } : {}),
+      tenantId,
+      branchId,
+    },
+  });
+}
+
+async function ensureTenantSettings(tx, tenantId) {
+  return tx.tenantSettings.upsert({
+    where: { tenantId },
+    update: {},
+    create: {
+      tenantId,
+      storeName: DEFAULT_TENANT_SETTINGS.storeName,
+      dashboardName: DEFAULT_TENANT_SETTINGS.dashboardName,
+      addressLines: DEFAULT_TENANT_SETTINGS.addressLines,
+      phone: DEFAULT_TENANT_SETTINGS.phone,
+      legalFooterLines: DEFAULT_TENANT_SETTINGS.legalFooterLines,
+      timezone: DEFAULT_TENANT_SETTINGS.timezone,
+      currency: DEFAULT_TENANT_SETTINGS.currency,
+      rentalDayCountMode: DEFAULT_TENANT_SETTINGS.rentalDayCountMode,
+      rentalCutoffHour: DEFAULT_TENANT_SETTINGS.rentalCutoffHour,
+      rentalCutoffMinute: DEFAULT_TENANT_SETTINGS.rentalCutoffMinute,
+      financialClosingDay: DEFAULT_TENANT_SETTINGS.financialClosingDay,
+    },
+  });
+}
+
+function resolveRentalSchedule(payload, rentalDayPolicy, defaultStartAt) {
+  const startAtInput = parseIsoDate(payload?.rentalStartAt, 'rentalStartAt');
+  const endAtInput = parseIsoDate(payload?.rentalEndAt, 'rentalEndAt');
+  const rentalStartAt = startAtInput || defaultStartAt;
+  const rentalEndAt = endAtInput || null;
+
+  if (rentalEndAt && rentalEndAt <= rentalStartAt) {
+    throw new Error('rentalEndAt must be after rentalStartAt');
+  }
+
+  let duration;
+  if (payload?.duration != null) {
+    duration = normalizeHalfDayDuration(payload.duration);
+  } else if (rentalEndAt) {
+    duration = calculateRentalDurationFromRange(rentalStartAt, rentalEndAt, rentalDayPolicy);
+  } else {
+    throw new Error('Rental duration or rental end time is required');
+  }
+
+  const plannedReturnDate = rentalEndAt || new Date(rentalStartAt.getTime() + (duration * 24 * 60 * 60 * 1000));
+  return { rentalStartAt, duration, plannedReturnDate };
+}
+
+async function reserveRentalItems(tx, items, { tenantId, branchId }) {
+  const normalizedItems = [];
+  const itemRequests = new Map();
+
+  for (const inputItem of items) {
+    const itemId = String(inputItem.id || '').trim();
+    const qty = Number(inputItem.qty);
+
+    if (!itemId) {
+      throw new Error('Item id is required');
+    }
+
+    if (!Number.isFinite(qty) || qty < 1) {
+      throw new Error(`Invalid qty for item ${itemId}`);
+    }
+
+    const normalizedQty = Math.trunc(qty);
+    const existing = itemRequests.get(itemId);
+    if (existing) {
+      existing.qty += normalizedQty;
+    } else {
+      itemRequests.set(itemId, { qty: normalizedQty, notes: inputItem.notes || '' });
+    }
+  }
+
+  const requestedItemIds = [...itemRequests.keys()];
+  const storedItems = await tx.item.findMany({
+    where: { id: { in: requestedItemIds } },
+    include: { category: true },
+  });
+  const itemsById = new Map(storedItems.map((item) => [item.id, item]));
+
+  for (const [itemId, request] of itemRequests.entries()) {
+    const item = itemsById.get(itemId);
+    if (!item) {
+      throw new Error(`Item ${itemId} not found`);
+    }
+    if (item.tenantId && item.tenantId !== tenantId) {
+      throw new Error(`Item ${itemId} not available in current tenant`);
+    }
+    if (item.branchId && item.branchId !== branchId) {
+      throw new Error(`Item ${itemId} not available in current branch`);
+    }
+    if (item.archivedAt) {
+      throw new Error(`Item ${item.name} is archived`);
+    }
+
+    const decrementResult = await tx.item.updateMany({
+      where: withTenantBranchScope({
+        id: item.id,
+        archivedAt: null,
+        stock: { gte: request.qty },
+      }, { tenantId, branchId }),
+      data: {
+        stock: { decrement: request.qty },
+      },
+    });
+
+    if (decrementResult.count === 0) {
+      const latestItem = await tx.item.findUnique({
+        where: { id: item.id },
+        select: { archivedAt: true },
+      });
+      if (latestItem?.archivedAt) {
+        throw new Error(`Item ${item.name} is archived`);
+      }
+      throw new Error(`Insufficient stock for ${item.name}`);
+    }
+
+    normalizedItems.push({
+      itemId: item.id,
+      itemName: item.name,
+      categoryName: item.category.name,
+      price: item.price,
+      qty: request.qty,
+      notes: request.notes,
+    });
+  }
+
+  return normalizedItems;
+}
+
+export async function createRental(payload, context) {
+  const tenantId = requireTenantId(context);
+  const branchId = requireBranchId(context);
+  const actorUserId = String(context?.actorUserId || '').trim() || null;
+  const parsedCustomer = parseCustomerInput(payload?.customer);
+  const identityCardHeld = payload?.identityCardHeld !== false;
+  const items = Array.isArray(payload?.items) ? payload.items : [];
+
   if (items.length === 0) {
     throw new Error('Rental items are required');
   }
 
   await assertTenantCanCreateRental(tenantId);
 
-
   const rental = await prisma.$transaction(async (tx) => {
-    const tenantSettings = await tx.tenantSettings.upsert({
-      where: { tenantId },
-      update: {},
-      create: {
-        tenantId,
-        storeName: DEFAULT_TENANT_SETTINGS.storeName,
-        dashboardName: DEFAULT_TENANT_SETTINGS.dashboardName,
-        addressLines: DEFAULT_TENANT_SETTINGS.addressLines,
-        phone: DEFAULT_TENANT_SETTINGS.phone,
-        legalFooterLines: DEFAULT_TENANT_SETTINGS.legalFooterLines,
-        timezone: DEFAULT_TENANT_SETTINGS.timezone,
-        currency: DEFAULT_TENANT_SETTINGS.currency,
-        rentalDayCountMode: DEFAULT_TENANT_SETTINGS.rentalDayCountMode,
-        rentalCutoffHour: DEFAULT_TENANT_SETTINGS.rentalCutoffHour,
-        rentalCutoffMinute: DEFAULT_TENANT_SETTINGS.rentalCutoffMinute,
-      },
-    });
+    const tenantSettings = await ensureTenantSettings(tx, tenantId);
     const rentalDayPolicy = resolveRentalDayPolicy(tenantSettings);
-    const rentalStartAt = startAtInput || new Date();
-    const rentalEndAt = endAtInput || null;
-    let duration = 0;
-
-    if (rentalEndAt) {
-      duration = calculateRentalDurationFromRange(rentalStartAt, rentalEndAt, rentalDayPolicy);
-    } else if (Number.isFinite(legacyDurationInput) && legacyDurationInput >= 1) {
-      duration = Math.max(1, Math.trunc(legacyDurationInput));
-    } else {
-      throw new Error('Rental duration or rental end time is required');
-    }
-
-    const plannedReturnDate = rentalEndAt || new Date(rentalStartAt.getTime() + (duration * 24 * 60 * 60 * 1000));
-
-    const existingCustomer = await tx.customer.findFirst({
-      where: withTenantBranchScope({
-        phone: customerPhone,
-      }, context),
-      orderBy: { createdAt: 'asc' },
+    const { rentalStartAt, duration, plannedReturnDate } = resolveRentalSchedule(payload, rentalDayPolicy, new Date());
+    const customerRecord = await upsertBranchCustomer(tx, { tenantId, branchId, parsedCustomer });
+    const normalizedItems = await reserveRentalItems(tx, items, { tenantId, branchId });
+    const pricing = calculateRentalPricing({
+      items: normalizedItems,
+      duration,
+      discountType: payload?.discountType,
+      discountValue: payload?.discountValue,
     });
+    const total = pricing.total;
 
-    const customerRecord = existingCustomer
-      ? await tx.customer.update({
-          where: { id: existingCustomer.id },
-          data: {
-            name: customerName,
-            ...(customerAddress ? { address: customerAddress } : {}),
-            guarantee,
-            guaranteeOther,
-            ...(customerIdNumber ? { idNumber: customerIdNumber } : {}),
-            tenantId,
-            branchId,
-          },
-        })
-      : await tx.customer.create({
-          data: {
-            name: customerName,
-            phone: customerPhone,
-            ...(customerAddress ? { address: customerAddress } : {}),
-            guarantee,
-            guaranteeOther,
-            ...(customerIdNumber ? { idNumber: customerIdNumber } : {}),
-            tenantId,
-            branchId,
-          },
-        });
-
-    const normalizedItems = [];
-    const itemRequests = new Map();
-
-    for (const inputItem of items) {
-      const itemId = String(inputItem.id || '').trim();
-      const qty = Number(inputItem.qty);
-
-      if (!itemId) {
-        throw new Error('Item id is required');
-      }
-
-      if (!Number.isFinite(qty) || qty < 1) {
-        throw new Error(`Invalid qty for item ${itemId}`);
-      }
-
-      const existing = itemRequests.get(itemId);
-      if (existing) {
-        existing.qty += qty;
-      } else {
-        itemRequests.set(itemId, { qty, notes: inputItem.notes || '' });
-      }
-    }
-
-    const requestedItemIds = [...itemRequests.keys()];
-    const storedItems = await tx.item.findMany({
-      where: {
-        id: { in: requestedItemIds },
-      },
-      include: { category: true },
-    });
-    const itemsById = new Map(storedItems.map((item) => [item.id, item]));
-
-    for (const [itemId, request] of itemRequests.entries()) {
-      const item = itemsById.get(itemId);
-
-      if (!item) {
-        throw new Error(`Item ${itemId} not found`);
-      }
-
-      if (context?.tenantId && item.tenantId && item.tenantId !== context.tenantId) {
-        throw new Error(`Item ${itemId} not available in current tenant`);
-      }
-
-      if (context?.branchId && item.branchId && item.branchId !== context.branchId) {
-        throw new Error(`Item ${itemId} not available in current branch`);
-      }
-
-      if (item.archivedAt) {
-        throw new Error(`Item ${item.name} is archived`);
-      }
-
-      const decrementResult = await tx.item.updateMany({
-        where: withTenantBranchScope({
-          id: item.id,
-          archivedAt: null,
-          stock: { gte: request.qty },
-        }, context),
-        data: {
-          stock: {
-            decrement: request.qty,
-          },
-        },
-      });
-
-      if (decrementResult.count === 0) {
-        const latestItem = await tx.item.findUnique({
-          where: { id: item.id },
-          select: { archivedAt: true },
-        });
-        if (latestItem?.archivedAt) {
-          throw new Error(`Item ${item.name} is archived`);
-        }
-        throw new Error(`Insufficient stock for ${item.name}`);
-      }
-
-      normalizedItems.push({
-        itemId: item.id,
-        itemName: item.name,
-        categoryName: item.category.name,
-        price: item.price,
-        qty: request.qty,
-        notes: request.notes,
-      });
-    }
-
-    const total = normalizedItems.reduce((sum, item) => sum + (item.price * item.qty * duration), 0);
     const initialPayment = payload?.initialPayment || {
       status: 'BELUM_BAYAR',
       method: 'TUNAI',
@@ -2071,7 +2148,7 @@ export async function createRental(payload, context) {
       throw new Error('Pembayaran nanti tidak boleh memiliki nominal pembayaran.');
     }
 
-    if (hasInitialPayment && initialPaymentAmount <= 0) {
+    if (hasInitialPayment && initialPaymentAmount <= 0 && (initialPaymentStatus === 'DP' || total > 0)) {
       throw new Error('Nominal pembayaran wajib lebih dari nol.');
     }
 
@@ -2098,15 +2175,19 @@ export async function createRental(payload, context) {
         customerId: customerRecord.id,
         tenantId,
         branchId,
-        customerName,
-        customerPhone,
-        guarantee,
-        guaranteeOther,
-        idNumber: rentalIdNumber,
+        customerName: parsedCustomer.customerName,
+        customerPhone: parsedCustomer.customerPhone,
+        guarantee: parsedCustomer.guarantee,
+        guaranteeOther: parsedCustomer.guaranteeOther,
+        idNumber: parsedCustomer.rentalIdNumber,
         identityCardHeld,
         duration,
+        subtotal: pricing.subtotal,
+        discountType: pricing.discountType,
+        discountValue: pricing.discountValue,
+        discountAmount: pricing.discountAmount,
         total,
-        paymentStatus: hasInitialPayment ? (initialPaymentStatus === 'LUNAS' ? 'LUNAS' : 'SEBAGIAN') : 'BELUM_BAYAR',
+        paymentStatus: total === 0 ? 'LUNAS' : (hasInitialPayment ? (initialPaymentStatus === 'LUNAS' ? 'LUNAS' : 'SEBAGIAN') : 'BELUM_BAYAR'),
         paymentMethod: initialPaymentMethod,
         paidAmount: initialPaymentAmount,
         status: 'Active',
@@ -2121,7 +2202,7 @@ export async function createRental(payload, context) {
       },
     });
 
-    if (hasInitialPayment) {
+    if (hasInitialPayment && initialPaymentAmount > 0) {
       const payment = await tx.rentalPayment.create({
         data: {
           rentalId: createdRental.id,
@@ -2158,14 +2239,20 @@ export async function createRental(payload, context) {
 
     const rentalWithRelations = await tx.rental.findUnique({
       where: { id: createdRental.id },
-      include: {
-        items: true,
-        payments: { orderBy: { paidAt: 'asc' } },
-        charges: { orderBy: { chargedAt: 'asc' } },
-      },
+      include: RENTAL_RELATIONS_INCLUDE,
     });
     if (actorUserId) {
-      await tx.auditLog.create({ data: { actorUserId, tenantId, branchId, action: 'RENTAL_CREATED', targetType: 'rental', targetId: createdRental.id, snapshotBefore: { after: toAuditRentalSnapshot(rentalWithRelations) } } });
+      await tx.auditLog.create({
+        data: {
+          actorUserId,
+          tenantId,
+          branchId,
+          action: 'RENTAL_CREATED',
+          targetType: 'rental',
+          targetId: createdRental.id,
+          snapshotBefore: { after: toAuditRentalSnapshot(rentalWithRelations) },
+        },
+      });
     }
     return rentalWithRelations;
   });
@@ -2179,6 +2266,11 @@ function createHttpError(statusCode, message) {
   return error;
 }
 
+function isSerializationRetryError(error) {
+  return error?.code === 'P2034'
+    || (error?.code === 'P2010' && String(error?.meta?.code || '') === '40001');
+}
+
 async function withSerializableTransaction(operation) {
   let lastError;
   for (let attempt = 0; attempt < 3; attempt += 1) {
@@ -2186,7 +2278,7 @@ async function withSerializableTransaction(operation) {
       return await prisma.$transaction(operation, { isolationLevel: 'Serializable' });
     } catch (error) {
       lastError = error;
-      if (error?.code !== 'P2034' || attempt === 2) throw error;
+      if (!isSerializationRetryError(error) || attempt === 2) throw error;
     }
   }
   throw lastError;
@@ -2196,6 +2288,7 @@ async function loadPaymentResult(tx, rentalId, paymentId) {
   const rental = await tx.rental.findUnique({
     where: { id: rentalId },
     include: {
+      customer: { select: { address: true } },
       items: { orderBy: { createdAt: 'asc' } },
       payments: { orderBy: { paidAt: 'asc' } },
       charges: { orderBy: { chargedAt: 'asc' } },
@@ -2309,21 +2402,9 @@ export async function updateRental(rentalId, payload, context) {
   const actorUserId = String(context?.actorUserId || '').trim();
   const targetRentalId = String(rentalId || '').trim();
   const editReason = String(payload?.editReason || '').trim();
-  const customer = payload?.customer || {};
-  const customerName = String(customer.name || '').trim();
-  const customerPhone = String(customer.phone || '').trim();
-  const customerAddress = String(customer.address || '').trim();
-  const guarantee = String(customer.guarantee || 'KTP').trim() || 'KTP';
-  const guaranteeOther = guarantee === 'Lainnya' ? String(customer.guaranteeOther || '').trim() : '';
-  const rawIdNumber = String(customer.idNumber || '').trim();
-  const hasExplicitIdNumber = rawIdNumber !== '' && rawIdNumber !== '0';
-  const customerIdNumber = hasExplicitIdNumber ? rawIdNumber : null;
-  const rentalIdNumber = hasExplicitIdNumber ? rawIdNumber : `RNDM-${Math.floor(100000 + Math.random() * 900000)}`;
+  const parsedCustomer = parseCustomerInput(payload?.customer);
   const identityCardHeld = payload?.identityCardHeld !== false;
   const items = Array.isArray(payload?.items) ? payload.items : [];
-  const startAtInput = parseIsoDate(payload?.rentalStartAt, 'rentalStartAt');
-  const endAtInput = parseIsoDate(payload?.rentalEndAt, 'rentalEndAt');
-  const legacyDurationInput = Number(payload?.duration);
 
   if (!targetRentalId) {
     throw new Error('Rental not found');
@@ -2337,18 +2418,9 @@ export async function updateRental(rentalId, payload, context) {
     throw new Error('Edit reason is required');
   }
 
-  if (!customerName) {
-    throw new Error('Customer name is required');
-  }
-
-  if (!customerPhone) {
-    throw new Error('Customer phone is required');
-  }
-
   if (items.length === 0) {
     throw new Error('Rental items are required');
   }
-
 
   const result = await withSerializableTransaction(async (tx) => {
     const rental = await tx.rental.findUnique({
@@ -2402,38 +2474,13 @@ export async function updateRental(rentalId, payload, context) {
       throw new Error('Rental already returned');
     }
 
-    const tenantSettings = await tx.tenantSettings.upsert({
-      where: { tenantId },
-      update: {},
-      create: {
-        tenantId,
-        storeName: DEFAULT_TENANT_SETTINGS.storeName,
-        dashboardName: DEFAULT_TENANT_SETTINGS.dashboardName,
-        addressLines: DEFAULT_TENANT_SETTINGS.addressLines,
-        phone: DEFAULT_TENANT_SETTINGS.phone,
-        legalFooterLines: DEFAULT_TENANT_SETTINGS.legalFooterLines,
-        timezone: DEFAULT_TENANT_SETTINGS.timezone,
-        currency: DEFAULT_TENANT_SETTINGS.currency,
-        rentalDayCountMode: DEFAULT_TENANT_SETTINGS.rentalDayCountMode,
-        rentalCutoffHour: DEFAULT_TENANT_SETTINGS.rentalCutoffHour,
-        rentalCutoffMinute: DEFAULT_TENANT_SETTINGS.rentalCutoffMinute,
-        financialClosingDay: DEFAULT_TENANT_SETTINGS.financialClosingDay,
-      },
-    });
+    const tenantSettings = await ensureTenantSettings(tx, tenantId);
     const rentalDayPolicy = resolveRentalDayPolicy(tenantSettings);
-    const rentalStartAt = startAtInput || rental.date || new Date();
-    const rentalEndAt = endAtInput || null;
-    let duration = 0;
-
-    if (rentalEndAt) {
-      duration = calculateRentalDurationFromRange(rentalStartAt, rentalEndAt, rentalDayPolicy);
-    } else if (Number.isFinite(legacyDurationInput) && legacyDurationInput >= 1) {
-      duration = Math.max(1, Math.trunc(legacyDurationInput));
-    } else {
-      throw new Error('Rental duration or rental end time is required');
-    }
-
-    const plannedReturnDate = rentalEndAt || new Date(rentalStartAt.getTime() + (duration * 24 * 60 * 60 * 1000));
+    const { rentalStartAt, duration, plannedReturnDate } = resolveRentalSchedule(
+      payload,
+      rentalDayPolicy,
+      rental.date || new Date(),
+    );
     const beforeSnapshot = toAuditRentalSnapshot(rental);
 
     for (const rentalItem of rental.items) {
@@ -2447,132 +2494,31 @@ export async function updateRental(rentalId, payload, context) {
       });
     }
 
-    const normalizedItems = [];
-    const itemRequests = new Map();
-
-    for (const inputItem of items) {
-      const itemId = String(inputItem.id || '').trim();
-      const qty = Number(inputItem.qty);
-
-      if (!itemId) {
-        throw new Error('Item id is required');
-      }
-
-      if (!Number.isFinite(qty) || qty < 1) {
-        throw new Error(`Invalid qty for item ${itemId}`);
-      }
-
-      const existing = itemRequests.get(itemId);
-      if (existing) {
-        existing.qty += Math.trunc(qty);
-      } else {
-        itemRequests.set(itemId, { qty: Math.trunc(qty), notes: inputItem.notes || '' });
-      }
-    }
-
-    const requestedItemIds = [...itemRequests.keys()];
-    const storedItems = await tx.item.findMany({
-      where: {
-        id: { in: requestedItemIds },
-      },
-      include: { category: true },
+    const normalizedItems = await reserveRentalItems(tx, items, { tenantId, branchId });
+    const customerRecord = await upsertBranchCustomer(tx, {
+      tenantId,
+      branchId,
+      parsedCustomer,
+      clearEmptyIdNumber: true,
     });
-    const itemsById = new Map(storedItems.map((item) => [item.id, item]));
-
-    for (const [itemId, request] of itemRequests.entries()) {
-      const item = itemsById.get(itemId);
-
-      if (!item) {
-        throw new Error(`Item ${itemId} not found`);
-      }
-
-      if (item.tenantId && item.tenantId !== tenantId) {
-        throw new Error(`Item ${itemId} not available in current tenant`);
-      }
-
-      if (item.branchId && item.branchId !== branchId) {
-        throw new Error(`Item ${itemId} not available in current branch`);
-      }
-
-      if (item.archivedAt) {
-        throw new Error(`Item ${item.name} is archived`);
-      }
-
-      const decrementResult = await tx.item.updateMany({
-        where: withTenantBranchScope({
-          id: item.id,
-          archivedAt: null,
-          stock: { gte: request.qty },
-        }, context),
-        data: {
-          stock: {
-            decrement: request.qty,
-          },
-        },
-      });
-
-      if (decrementResult.count === 0) {
-        const latestItem = await tx.item.findUnique({
-          where: { id: item.id },
-          select: { archivedAt: true },
-        });
-        if (latestItem?.archivedAt) {
-          throw new Error(`Item ${item.name} is archived`);
-        }
-        throw new Error(`Insufficient stock for ${item.name}`);
-      }
-
-      normalizedItems.push({
-        itemId: item.id,
-        itemName: item.name,
-        categoryName: item.category.name,
-        price: item.price,
-        qty: request.qty,
-        notes: request.notes,
-      });
-    }
-
-    const existingCustomer = await tx.customer.findFirst({
-      where: withTenantBranchScope({
-        phone: customerPhone,
-      }, context),
-      orderBy: { createdAt: 'asc' },
+    const pricing = calculateRentalPricing({
+      items: normalizedItems,
+      duration,
+      discountType: payload?.discountType,
+      discountValue: payload?.discountValue,
     });
-
-    const customerRecord = existingCustomer
-      ? await tx.customer.update({
-          where: { id: existingCustomer.id },
-          data: {
-            name: customerName,
-            ...(customerAddress ? { address: customerAddress } : {}),
-            guarantee,
-            guaranteeOther,
-            idNumber: customerIdNumber,
-            tenantId,
-            branchId,
-          },
-        })
-      : await tx.customer.create({
-          data: {
-            name: customerName,
-            phone: customerPhone,
-            address: customerAddress,
-            guarantee,
-            guaranteeOther,
-            ...(customerIdNumber ? { idNumber: customerIdNumber } : {}),
-            tenantId,
-            branchId,
-          },
-        });
-
-    const total = normalizedItems.reduce((sum, item) => sum + (item.price * item.qty * duration), 0);
+    const total = pricing.total;
     const paidAmount = rental.payments.reduce((sum, row) => sum + row.amount, 0);
     const chargeAmount = rental.charges.reduce((sum, row) => sum + row.amount, 0);
     const nextInvoiceTotal = total + chargeAmount;
     if (nextInvoiceTotal < paidAmount) {
       throw createHttpError(409, 'Total sewa tidak boleh lebih kecil dari pembayaran yang sudah diterima.');
     }
-    const existingAccounting = deriveRentalAccounting({ baseTotal: total, charges: rental.charges, payments: rental.payments });
+    const existingAccounting = deriveRentalAccounting({
+      baseTotal: total,
+      charges: rental.charges,
+      payments: rental.payments,
+    });
     await tx.rentalItem.deleteMany({
       where: { rentalId: rental.id },
     });
@@ -2581,13 +2527,17 @@ export async function updateRental(rentalId, payload, context) {
       where: { id: rental.id },
       data: {
         customerId: customerRecord.id,
-        customerName,
-        customerPhone,
-        guarantee,
-        guaranteeOther,
-        idNumber: rentalIdNumber,
+        customerName: parsedCustomer.customerName,
+        customerPhone: parsedCustomer.customerPhone,
+        guarantee: parsedCustomer.guarantee,
+        guaranteeOther: parsedCustomer.guaranteeOther,
+        idNumber: parsedCustomer.rentalIdNumber,
         identityCardHeld,
         duration,
+        subtotal: pricing.subtotal,
+        discountType: pricing.discountType,
+        discountValue: pricing.discountValue,
+        discountAmount: pricing.discountAmount,
         total,
         paymentStatus: existingAccounting.paymentStatus,
         paymentMethod: existingAccounting.latestPaymentMethod,
@@ -2604,6 +2554,7 @@ export async function updateRental(rentalId, payload, context) {
         },
       },
       include: {
+        customer: { select: { address: true } },
         items: {
           orderBy: { createdAt: 'asc' },
         },
@@ -2941,10 +2892,6 @@ async function ensureCanAdministerTenant({
     const error = new Error('Forbidden');
     error.statusCode = 403;
     throw error;
-  }
-
-  if (normalizeRole(actorRole) === 'admin') {
-    return true;
   }
 
   assertTenantManager(actorMembership.role);
@@ -3761,7 +3708,7 @@ export async function listBranchesForUser({ userId, role, tenantId }) {
           },
         },
       });
-  const canAccessAll = canAccessAllTenantBranches(role, membership?.role);
+  const canAccessAll = isSuperuserRole(role) || ['owner', 'admin'].includes(normalizeRole(membership?.role));
 
   if (!canAccessAll) {
     const accessRows = await prisma.userBranchAccess.findMany({
@@ -4339,6 +4286,7 @@ export async function resolveTenantBranchContextForUser({
   role,
   requestedTenantId,
   requestedBranchId,
+  requireBranch = true,
 }) {
   const branchId = String(requestedBranchId || '').trim();
   let targetTenantId = String(requestedTenantId || '').trim();
@@ -4364,8 +4312,7 @@ export async function resolveTenantBranchContextForUser({
 
   const normalizedRole = normalizeRole(role);
   const isSuperuser = normalizedRole === 'superuser';
-  const isAdminLike = normalizedRole === 'admin' || isSuperuser;
-  const subscription = isAdminLike
+  const subscription = isSuperuser
     ? await resolveTenantSubscriptionForTenant(tenant.id)
     : await assertTenantSubscriptionUsable(tenant.id);
 
@@ -4379,11 +4326,14 @@ export async function resolveTenantBranchContextForUser({
           },
         },
       });
-  if (!isSuperuser && (!membership || !isActiveStatus(membership.status))) {
+  if (!isSuperuser && !membership) {
+    throw new Error('Tenant membership is required');
+  }
+  if (!isSuperuser && !isActiveStatus(membership.status)) {
     throw new Error('Tenant membership is inactive');
   }
-  const canAccessAll = canAccessAllTenantBranches(role, membership?.role);
-  const effectiveMembershipRole = isAdminLike ? 'admin' : membership?.role || null;
+  const canAccessAll = isSuperuser || ['owner', 'admin'].includes(normalizeRole(membership?.role));
+  const effectiveMembershipRole = isSuperuser ? 'admin' : membership.role;
 
   const baseBranchWhere = {
     tenantId: tenant.id,
@@ -4424,13 +4374,13 @@ export async function resolveTenantBranchContextForUser({
     orderBy: { createdAt: 'asc' },
   });
 
-  if (!branch) {
+  if (!branch && (requireBranch || Boolean(branchId))) {
     throw new Error('Branch not found');
   }
 
   return {
     tenantId: tenant.id,
-    branchId: branch.id,
+    branchId: branch?.id || '',
     membershipRole: effectiveMembershipRole,
     subscription: {
       features: Object.fromEntries(
@@ -4688,7 +4638,7 @@ export async function listCustomers({ query = '', page = 1, limit = 50 } = {}, c
           },
         ],
       }
-    : {}, context);
+    : {}, context, { includeBranchNull: false });
 
   const [customers, totalItems] = await prisma.$transaction([
     prisma.customer.findMany({
@@ -4713,68 +4663,22 @@ export async function listCustomers({ query = '', page = 1, limit = 50 } = {}, c
 
 export async function upsertCustomer(payload, context) {
   const tenantId = requireTenantId(context);
-  const branchId = String(context?.branchId || '').trim() || null;
-  const customer = payload || {};
-  const customerName = String(customer.name || '').trim();
-  const customerPhone = String(customer.phone || '').trim();
-  const customerAddress = String(customer.address || '').trim();
-  const guarantee = String(customer.guarantee || 'KTP').trim() || 'KTP';
-  const guaranteeOther = guarantee === 'Lainnya' ? String(customer.guaranteeOther || '').trim() : '';
-  const rawIdNumber = String(customer.idNumber || '').trim();
-  const hasExplicitIdNumber = rawIdNumber !== '' && rawIdNumber !== '0';
-  const customerIdNumber = hasExplicitIdNumber ? rawIdNumber : null;
+  const branchId = requireBranchId(context);
+  const parsedCustomer = parseCustomerInput(payload, { requireGuaranteeOther: true });
 
-  if (!customerName) {
-    throw new Error('Customer name is required');
+  try {
+    const savedCustomer = await upsertBranchCustomer(prisma, { tenantId, branchId, parsedCustomer });
+    return toCustomerDto(savedCustomer);
+  } catch (error) {
+    if (error?.code !== 'P2002') throw error;
+    const savedCustomer = await upsertBranchCustomer(prisma, { tenantId, branchId, parsedCustomer });
+    return toCustomerDto(savedCustomer);
   }
-
-  if (!customerPhone) {
-    throw new Error('Customer phone is required');
-  }
-
-  if (guarantee === 'Lainnya' && !guaranteeOther) {
-    throw new Error('guaranteeOther is required when guarantee is Lainnya');
-  }
-
-  const existingCustomer = await prisma.customer.findFirst({
-    where: withTenantBranchScope({
-      phone: customerPhone,
-    }, context),
-    orderBy: { createdAt: 'asc' },
-  });
-
-  const savedCustomer = existingCustomer
-    ? await prisma.customer.update({
-        where: { id: existingCustomer.id },
-        data: {
-          name: customerName,
-          ...(customerAddress ? { address: customerAddress } : {}),
-          guarantee,
-          guaranteeOther,
-          ...(customerIdNumber ? { idNumber: customerIdNumber } : {}),
-          tenantId,
-          branchId,
-        },
-      })
-    : await prisma.customer.create({
-        data: {
-          name: customerName,
-          phone: customerPhone,
-          ...(customerAddress ? { address: customerAddress } : {}),
-          guarantee,
-          guaranteeOther,
-          ...(customerIdNumber ? { idNumber: customerIdNumber } : {}),
-          tenantId,
-          branchId,
-        },
-      });
-
-  return toCustomerDto(savedCustomer);
 }
 
 export async function updateCustomerById(customerId, payload, context) {
   const tenantId = requireTenantId(context);
-  const branchId = String(context?.branchId || '').trim() || null;
+  const branchId = requireBranchId(context);
   const targetId = String(customerId || '').trim();
   if (!targetId) {
     throw new Error('Customer id is required');
@@ -4788,61 +4692,36 @@ export async function updateCustomerById(customerId, payload, context) {
     throw new Error('Customer not found');
   }
 
-  if (context?.tenantId && existing.tenantId && existing.tenantId !== context.tenantId) {
+  if (existing.tenantId !== tenantId || existing.branchId !== branchId) {
     throw new Error('Forbidden');
   }
 
-  if (context?.branchId && existing.branchId && existing.branchId !== context.branchId) {
-    throw new Error('Forbidden');
-  }
+  const parsedCustomer = parseCustomerInput(payload, { requireGuaranteeOther: true });
 
-  const customer = payload || {};
-  const customerName = String(customer.name || '').trim();
-  const customerPhone = String(customer.phone || '').trim();
-  const customerAddress = String(customer.address || '').trim();
-  const guarantee = String(customer.guarantee || 'KTP').trim() || 'KTP';
-  const guaranteeOther = guarantee === 'Lainnya' ? String(customer.guaranteeOther || '').trim() : '';
-  const rawIdNumber = String(customer.idNumber || '').trim();
-  const hasExplicitIdNumber = rawIdNumber !== '' && rawIdNumber !== '0';
-  const customerIdNumber = hasExplicitIdNumber ? rawIdNumber : null;
-
-  if (!customerName) {
-    throw new Error('Customer name is required');
-  }
-
-  if (!customerPhone) {
-    throw new Error('Customer phone is required');
-  }
-
-  if (guarantee === 'Lainnya' && !guaranteeOther) {
-    throw new Error('guaranteeOther is required when guarantee is Lainnya');
-  }
-
-  if (customerPhone !== existing.phone) {
+  if (parsedCustomer.customerPhone !== existing.phone) {
     const phoneOwner = await prisma.customer.findFirst({
       where: {
         tenantId,
-        phone: customerPhone,
-        id: {
-          not: targetId,
-        },
+        branchId,
+        phone: parsedCustomer.customerPhone,
+        id: { not: targetId },
       },
     });
 
     if (phoneOwner) {
-      throw new Error('Customer phone already exists');
+      throw createHttpError(409, 'Customer phone already exists');
     }
   }
 
   const updatedCustomer = await prisma.customer.update({
     where: { id: targetId },
     data: {
-      name: customerName,
-      phone: customerPhone,
-      address: customerAddress || null,
-      guarantee,
-      guaranteeOther,
-      idNumber: customerIdNumber,
+      name: parsedCustomer.customerName,
+      phone: parsedCustomer.customerPhone,
+      address: parsedCustomer.customerAddress || null,
+      guarantee: parsedCustomer.guarantee,
+      guaranteeOther: parsedCustomer.guaranteeOther,
+      idNumber: parsedCustomer.customerIdNumber,
       tenantId,
       branchId,
     },
@@ -4869,7 +4748,7 @@ export async function deleteCustomerById(customerId, context) {
     throw new Error('Forbidden');
   }
 
-  if (context?.branchId && existing.branchId && existing.branchId !== context.branchId) {
+  if (context?.branchId && existing.branchId !== context.branchId) {
     throw new Error('Forbidden');
   }
 
@@ -4893,6 +4772,7 @@ export async function processReturn(payload, context) {
 
   return withSerializableTransaction(async (tx) => {
     const includeRental = {
+      customer: { select: { address: true } },
       items: { orderBy: { createdAt: 'asc' } },
       payments: { orderBy: { paidAt: 'asc' } },
       charges: { orderBy: { chargedAt: 'asc' } },
@@ -4999,28 +4879,56 @@ export async function processReturn(payload, context) {
 
     const tenantSettings = await tx.tenantSettings.findUnique({
       where: { tenantId },
-      select: { rentalDayCountMode: true, rentalCutoffHour: true, rentalCutoffMinute: true },
+      select: { timezone: true, rentalDayCountMode: true, rentalCutoffHour: true, rentalCutoffMinute: true },
     });
     const lateDays = calculateBillableLateDays(rental.plannedReturnDate, returnedAt, tenantSettings);
     const dailyRate = rental.duration > 0 ? Math.round(rental.total / rental.duration) : 0;
     const calculatedAmount = lateDays * dailyRate;
-    const lateFeeAmount = payload?.lateFeeAmount == null ? calculatedAmount : Number(payload.lateFeeAmount);
-    if (!Number.isFinite(lateFeeAmount) || lateFeeAmount < 0) throw new Error('lateFeeAmount must be a number >= 0');
+    const lateFeeMode = String(payload?.lateFeeMode || 'NOMINAL').trim().toUpperCase() === 'PERCENT'
+      ? 'PERCENT'
+      : 'NOMINAL';
+    let lateFeeAmount = 0;
+    let lateFeePercent = null;
+    if (!applyLateFee) {
+      lateFeeAmount = 0;
+    } else if (lateFeeMode === 'PERCENT') {
+      lateFeePercent = Number(payload?.lateFeePercent);
+      if (!Number.isFinite(lateFeePercent) || lateFeePercent < 0 || lateFeePercent > 10000) {
+        throw new Error('lateFeePercent must be a number >= 0');
+      }
+      lateFeeAmount = Math.round((rental.total * lateFeePercent) / 100);
+    } else {
+      const rawLateFee = payload?.lateFeeAmount == null ? calculatedAmount : Number(payload.lateFeeAmount);
+      if (!Number.isFinite(rawLateFee) || rawLateFee < 0) {
+        throw new Error('lateFeeAmount must be a number >= 0');
+      }
+      lateFeeAmount = Math.round(rawLateFee);
+    }
 
     let charge = null;
     const charges = [...rental.charges];
-    if (applyLateFee && lateDays > 0) {
+    if (applyLateFee && lateFeeAmount > 0) {
+      let description;
+      if (lateFeeMode === 'PERCENT') {
+        description = `Denda ${lateFeePercent}% dari total sewa`;
+      } else if (lateDays > 0 && lateFeeAmount === calculatedAmount) {
+        description = `Keterlambatan ${lateDays} hari x Rp ${dailyRate.toLocaleString('id-ID')}`;
+      } else if (lateDays > 0) {
+        description = `Keterlambatan ${lateDays} hari (nominal disesuaikan kasir)`;
+      } else {
+        description = 'Denda / biaya tambahan (penyesuaian kasir)';
+      }
+
+      const useDailyBreakdown = lateFeeMode !== 'PERCENT' && lateDays > 0;
       charge = await tx.rentalCharge.create({
         data: {
           rentalId: rental.id,
           tenantId,
           branchId,
           type: 'LATE_FEE',
-          description: lateFeeAmount === calculatedAmount
-            ? `Keterlambatan ${lateDays} hari x Rp ${dailyRate.toLocaleString('id-ID')}`
-            : `Keterlambatan ${lateDays} hari (nominal disesuaikan kasir)`,
-          quantity: lateDays,
-          unitAmount: dailyRate,
+          description,
+          quantity: useDailyBreakdown ? lateDays : 1,
+          unitAmount: useDailyBreakdown ? dailyRate : lateFeeAmount,
           amount: lateFeeAmount,
           chargedAt: returnedAt,
           createdByUserId: actorUserId,
@@ -5140,7 +5048,13 @@ function toAuditRentalSnapshot(rental) {
     guaranteeOther: rental.guaranteeOther || null,
     idNumber: rental.idNumber || null,
     identityCardHeld: rental.identityCardHeld !== false,
-    duration: rental.duration,
+    duration: Number(rental.duration),
+    subtotal: rental.subtotal ?? (rental.total + (Number(rental.discountAmount) || 0)),
+    discount: {
+      type: rental.discountType || 'NOMINAL',
+      value: Number(rental.discountValue || 0),
+      amount: Number(rental.discountAmount || 0),
+    },
     total: rental.total,
     paymentStatus,
     paymentMethod: rental.paymentMethod || 'TUNAI',
@@ -5184,11 +5098,18 @@ export async function deleteRentalByAdmin({ actorUserId, rentalId, reason, conte
     throw new Error('Delete reason is required');
   }
 
-  const result = await prisma.$transaction(async (tx) => {
+  const result = await withSerializableTransaction(async (tx) => {
+    await tx.$queryRaw`
+      SELECT "id"
+      FROM "Rental"
+      WHERE "id" = ${targetRentalId}
+      FOR UPDATE
+    `;
+
     const rental = await tx.rental.findUnique({
       where: { id: targetRentalId },
       include: {
-        items: true,
+        ...RENTAL_RELATIONS_INCLUDE,
         returnRecord: true,
       },
     });
@@ -5266,7 +5187,7 @@ export async function deleteRentalByAdmin({ actorUserId, rentalId, reason, conte
     const updated = await tx.rental.findUnique({
       where: { id: rental.id },
       include: {
-        items: true,
+        ...RENTAL_RELATIONS_INCLUDE,
         returnRecord: true,
       },
     });
@@ -5767,14 +5688,7 @@ export async function updateUserByAdmin(userId, payload) {
     }
   }
 
-  if (normalizeRole(existing.role) === 'admin' && role !== 'admin') {
-    const adminCount = await prisma.user.count({
-      where: { role: 'admin' },
-    });
-    if (adminCount <= 1) {
-      throw new Error('At least one admin account is required');
-    }
-  }
+  await assertNotLastPrivilegedUser(existing.role, role);
 
   const updated = await prisma.user.update({
     where: { id: targetId },
@@ -5846,6 +5760,22 @@ export async function changeOwnPassword(userId, currentPassword, newPassword, pa
   return { updated: true };
 }
 
+async function assertNotLastPrivilegedUser(existingRole, nextRole = null) {
+  const normalizedExisting = normalizeRole(existingRole);
+  if (normalizedExisting !== 'admin' && normalizedExisting !== 'superuser') {
+    return;
+  }
+  if (nextRole && normalizeRole(nextRole) === normalizedExisting) {
+    return;
+  }
+  const remainingCount = await prisma.user.count({
+    where: { role: normalizedExisting },
+  });
+  if (remainingCount <= 1) {
+    throw new Error(`At least one ${normalizedExisting} account is required`);
+  }
+}
+
 export async function deleteUserByAdmin(actorUserId, targetUserId) {
   const actorId = String(actorUserId || '').trim();
   const userId = String(targetUserId || '').trim();
@@ -5870,15 +5800,7 @@ export async function deleteUserByAdmin(actorUserId, targetUserId) {
     throw new Error('User not found');
   }
 
-  if (normalizeRole(existing.role) === 'admin') {
-    const adminCount = await prisma.user.count({
-      where: { role: 'admin' },
-    });
-
-    if (adminCount <= 1) {
-      throw new Error('At least one admin account is required');
-    }
-  }
+  await assertNotLastPrivilegedUser(existing.role);
 
   await prisma.user.delete({
     where: { id: userId },

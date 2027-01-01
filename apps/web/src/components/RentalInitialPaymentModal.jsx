@@ -43,10 +43,12 @@ export default function RentalInitialPaymentModal({ isOpen, rental, onClose, onS
   const [note, setNote] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const hasRental = Boolean(rental);
+  const rentalId = rental?.id || '';
   const total = getRentalTotal(rental);
 
   useEffect(() => {
-    if (!isOpen || !rental) {
+    if (!isOpen || !hasRental) {
       return;
     }
 
@@ -58,7 +60,7 @@ export default function RentalInitialPaymentModal({ isOpen, rental, onClose, onS
     setNote('');
     setErrorMessage('');
     setIsSubmitting(false);
-  }, [isOpen, rental?.id, total]);
+  }, [hasRental, isOpen, rentalId, total]);
 
   if (!isOpen || !rental) {
     return null;
@@ -104,11 +106,14 @@ export default function RentalInitialPaymentModal({ isOpen, rental, onClose, onS
     setErrorMessage('');
     setIsSubmitting(true);
     try {
+      if (status !== 'BELUM_BAYAR' && !idempotencyKeyRef.current) {
+        idempotencyKeyRef.current = createIdempotencyKey();
+      }
       await onSubmit({
         status,
         amount: status === 'BELUM_BAYAR' ? 0 : parsedAmount,
         method,
-        ...(status !== 'BELUM_BAYAR' ? { paidAt: parsedPaidAt.toISOString(), idempotencyKey: idempotencyKeyRef.current || createIdempotencyKey() } : {}),
+        ...(status !== 'BELUM_BAYAR' ? { paidAt: parsedPaidAt.toISOString(), idempotencyKey: idempotencyKeyRef.current } : {}),
         note: note.trim(),
       });
       onClose();

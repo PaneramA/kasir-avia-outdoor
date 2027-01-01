@@ -16,8 +16,28 @@ describe('top-level API routes', () => {
   it('exposes only recognized business errors to clients', () => {
     expect(isSafeClientErrorMessage('Stock must be a number >= 0')).toBe(true);
     expect(isSafeClientErrorMessage('Rental already returned')).toBe(true);
+    expect(isSafeClientErrorMessage('Calendar range requires startDate and endDate')).toBe(true);
+    expect(isSafeClientErrorMessage('Pembayaran nanti tidak boleh memiliki nominal pembayaran.')).toBe(true);
+    expect(isSafeClientErrorMessage('Nominal pembayaran melebihi total sewa.')).toBe(true);
+    expect(isSafeClientErrorMessage('Nominal DP harus lebih kecil dari total sewa.')).toBe(true);
+    expect(isSafeClientErrorMessage('Nominal pembayaran lunas harus sama dengan total sewa.')).toBe(true);
+    expect(isSafeClientErrorMessage('Tanggal pembayaran awal tidak valid.')).toBe(true);
+    expect(isSafeClientErrorMessage('Persentase diskon harus antara 0 sampai 100.')).toBe(true);
+    expect(isSafeClientErrorMessage('Nominal diskon tidak boleh melebihi subtotal sewa.')).toBe(true);
+    expect(isSafeClientErrorMessage('Durasi sewa harus minimal 0.5 hari dengan kelipatan 0.5.')).toBe(true);
     expect(isSafeClientErrorMessage('Prisma transaction failed at db.internal:5432')).toBe(false);
     expect(isSafeClientErrorMessage('Unexpected invariant details')).toBe(false);
+  });
+
+  it('requires authentication for /api/schema', async () => {
+    const req = { method: 'GET', url: '/api/schema', headers: {} };
+    const res = createResponse();
+    const handled = await apiRoute(req, res, {
+      jwtSecret: 'test-jwt-secret-with-at-least-thirty-two-characters',
+    });
+
+    expect(handled).toBe(true);
+    expect(res.writeHead).toHaveBeenCalledWith(401, expect.any(Object));
   });
 
   it('keeps public registration removed', async () => {
@@ -30,12 +50,14 @@ describe('top-level API routes', () => {
     expect(res.end.mock.calls[0][0]).toContain('Route not found');
   });
 
-  it('returns service health without authentication', () => {
+  it('returns service health without authentication', async () => {
     const req = { method: 'GET', url: '/health' };
     const res = createResponse();
-    expect(healthRoute(req, res)).toBe(true);
-    expect(res.writeHead).toHaveBeenCalledWith(200, expect.any(Object));
-    expect(JSON.parse(res.end.mock.calls[0][0])).toMatchObject({ ok: true, service: 'avia-api' });
+    expect(healthRoute(req, res, { checkDatabase: async () => {} })).toBe(true);
+    await vi.waitFor(() => {
+      expect(res.writeHead).toHaveBeenCalledWith(200, expect.any(Object));
+    });
+    expect(JSON.parse(res.end.mock.calls[0][0])).toMatchObject({ ok: true, service: 'avia-api', database: 'ok' });
   });
 
   it('returns 413 when a request body exceeds the configured limit', async () => {

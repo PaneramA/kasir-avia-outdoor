@@ -32,6 +32,11 @@ const initialTenantUserForm = {
   tenantRole: 'kasir',
 }
 
+function withTenantId(payload, tenantId) {
+  const normalizedTenantId = String(tenantId || '').trim()
+  return normalizedTenantId ? { ...payload, tenantId: normalizedTenantId } : { ...payload }
+}
+
 const TeamSettings = ({ userId = '', tenantId = '', branchId = '' }) => {
   const currentUser = getStoredSession().user
 
@@ -117,7 +122,7 @@ const TeamSettings = ({ userId = '', tenantId = '', branchId = '' }) => {
       if (membershipForm.role === 'owner' && !canManageOwnerMembership) {
         throw new Error('Hanya owner tenant yang dapat menambah role owner.')
       }
-      const saved = await createOrUpdateTenantMembership(membershipForm)
+      const saved = await createOrUpdateTenantMembership(withTenantId(membershipForm, tenantId))
       await membershipQuery.mutate((current = []) => {
         const exists = current.some((membership) => membership.id === saved.id)
         return exists
@@ -167,7 +172,7 @@ const TeamSettings = ({ userId = '', tenantId = '', branchId = '' }) => {
 
     try {
       setIsSubmittingTenantUser(true)
-      await createTenantUserAccount(tenantUserForm)
+      await createTenantUserAccount(withTenantId(tenantUserForm, tenantId))
       setMessage('User toko baru berhasil dibuat dan langsung aktif di tenant ini.')
       setTenantUserForm(initialTenantUserForm)
       void Promise.all([userQuery.mutate(), membershipQuery.mutate()])
@@ -204,7 +209,7 @@ const TeamSettings = ({ userId = '', tenantId = '', branchId = '' }) => {
 
     try {
       setIsSubmittingAccess(true)
-      const saved = await createOrUpdateBranchAccess(accessForm)
+      const saved = await createOrUpdateBranchAccess(withTenantId(accessForm, tenantId))
       await accessQuery.mutate((current = []) => {
         const exists = current.some((access) => access.id === saved.id)
         return exists ? current.map((access) => (access.id === saved.id ? saved : access)) : [...current, saved]

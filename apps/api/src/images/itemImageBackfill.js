@@ -69,6 +69,7 @@ export async function backfillItemImages({
   apply = false,
   tenantId = '',
   limit = 50,
+  cursor = '',
   storageDir,
   publicBaseUrl,
   processImage = defaultProcessImage,
@@ -80,33 +81,75 @@ export async function backfillItemImages({
 
   const normalizedTenantId = String(tenantId || '').trim();
   const safeLimit = toPositiveLimit(limit);
-  const items = await database.item.findMany({
-    select: {
-      id: true,
-      name: true,
-      tenantId: true,
-      branchId: true,
-      image: true,
-    },
-    where: {
-      image: { startsWith: 'data:image/' },
-      ...(normalizedTenantId ? { tenantId: normalizedTenantId } : {}),
-    },
-    orderBy: { createdAt: 'asc' },
-    take: safeLimit,
-  });
-  const candidates = selectItemImageBackfillCandidates(items, {
-    tenantId: normalizedTenantId,
-    limit: safeLimit,
-  });
+  let lastSeenId = String(cursor || '').trim();
+  const seenIds = new Set();
+  const candidates = [];
+  let scanned = 0;
+  let hasMore = false;
+  const maxScanned = safeLimit * 10;
+
+  while (candidates.length < safeLimit && scanned < maxScanned) {
+    const remaining = safeLimit - candidates.length;
+    const batch = await database.item.findMany({
+      select: {
+        id: true,
+        name: true,
+        tenantId: true,
+        branchId: true,
+        image: true,
+      },
+      where: {
+        image: { startsWith: 'data:image/' },
+        ...(normalizedTenantId ? { tenantId: normalizedTenantId } : {}),
+        ...(lastSeenId ? { id: { gt: lastSeenId } } : {}),
+      },
+      orderBy: { id: 'asc' },
+      take: remaining,
+    });
+
+    if (!Array.isArray(batch) || batch.length === 0) {
+      hasMore = false;
+      break;
+    }
+
+    const unseenBatch = batch.filter((item) => {
+      const id = String(item?.id || '').trim();
+      if (!id || seenIds.has(id)) {
+        return false;
+      }
+      seenIds.add(id);
+      return true;
+    });
+
+    if (unseenBatch.length === 0) {
+      hasMore = false;
+      break;
+    }
+
+    scanned += unseenBatch.length;
+    const batchCandidates = selectItemImageBackfillCandidates(unseenBatch, {
+      tenantId: normalizedTenantId,
+      limit: remaining,
+    });
+    candidates.push(...batchCandidates);
+
+    lastSeenId = String(unseenBatch.at(-1).id).trim();
+    if (batch.length < remaining) {
+      hasMore = false;
+      break;
+    }
+
+    hasMore = true;
+  }
 
   const result = {
     ok: true,
     mode: apply ? 'apply' : 'dry-run',
-    scanned: Array.isArray(items) ? items.length : 0,
+    scanned,
     candidates: candidates.length,
     converted: 0,
     failures: [],
+    nextCursor: hasMore && lastSeenId ? lastSeenId : null,
     items: candidates.map((item) => ({
       id: item.id,
       name: item.name,

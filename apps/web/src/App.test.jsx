@@ -8,6 +8,12 @@ import { SWRConfig } from 'swr';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App.jsx';
 import {
+  createBranch,
+  createOrUpdateBranchAccess,
+  createOrUpdateTenantMembership,
+  createTenantUserAccount,
+  deleteRentalByAdmin,
+  fetchBranchAccess,
   fetchBranches,
   fetchCategories,
   fetchCurrentBranchSettings,
@@ -19,12 +25,16 @@ import {
   fetchFinancialRecapPage,
   fetchItems,
   fetchPlans,
+  fetchRentalHistoryPage,
   fetchRentals,
+  fetchTenantMemberships,
+  fetchTenantUsers,
   fetchTenants,
   getActiveTenantContext,
   getStoredSession,
   logout,
   setActiveTenantContext,
+  verifyRentalDelete,
 } from './lib/api.js';
 
 vi.mock('./lib/api.js', () => ({
@@ -54,6 +64,7 @@ vi.mock('./lib/api.js', () => ({
   fetchCurrentUser: vi.fn(),
   fetchItems: vi.fn(),
   fetchPlans: vi.fn(),
+  fetchRentalHistoryPage: vi.fn(),
   fetchRentals: vi.fn(),
   fetchTenantMemberships: vi.fn(),
   fetchTenantUsers: vi.fn(),
@@ -167,6 +178,11 @@ beforeEach(() => {
     nextCursor: null,
   });
   fetchPlans.mockResolvedValue([]);
+  fetchRentalHistoryPage.mockResolvedValue({
+    items: [],
+    nextCursor: null,
+    summary: { totalTransactions: 0, activeTransactions: 0, returnedTransactions: 0, totalRevenue: 0 },
+  });
 });
 
 describe('application state orchestration', () => {
@@ -184,6 +200,11 @@ describe('application state orchestration', () => {
     fetchCurrentUser.mockResolvedValue(admin);
     fetchTenants.mockResolvedValue([]);
     fetchPlans.mockResolvedValue([]);
+  fetchRentalHistoryPage.mockResolvedValue({
+    items: [],
+    nextCursor: null,
+    summary: { totalTransactions: 0, activeTransactions: 0, returnedTransactions: 0, totalRevenue: 0 },
+  });
     renderApp('/admin');
 
     expect(await screen.findByText('Sewantara Admin')).toBeInTheDocument();
@@ -197,6 +218,11 @@ describe('application state orchestration', () => {
     getStoredSession.mockReturnValue({ token: 'admin-token', user: admin });
     fetchCurrentUser.mockResolvedValue(admin);
     fetchPlans.mockResolvedValue([]);
+  fetchRentalHistoryPage.mockResolvedValue({
+    items: [],
+    nextCursor: null,
+    summary: { totalTransactions: 0, activeTransactions: 0, returnedTransactions: 0, totalRevenue: 0 },
+  });
     renderApp('/dashboard');
 
     expect(await screen.findByText('Sewantara Admin')).toBeInTheDocument();
@@ -396,36 +422,43 @@ describe('application state orchestration', () => {
   });
 
   it('remounts the return form when the active tenant changes', async () => {
-    mockOperationalSession();
-    fetchRentals.mockResolvedValue([{
-      id: 'RET-1',
-      status: 'Active',
-      date: '2026-09-01T08:00:00.000Z',
-      plannedReturnDate: '2026-09-02T08:00:00.000Z',
-      rentalEndAt: '2026-09-02T08:00:00.000Z',
-      duration: 1,
-      total: 100000,
-      customer: { name: 'Budi', phone: '08123456789' },
-      items: [{ id: 'item-1', name: 'Tenda Dome', qty: 1, price: 100000 }],
-      payment: { status: 'LUNAS', paidAmount: 100000, totalDue: 100000, remainingAmount: 0 },
-    }]);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-09-10T08:00:00.000Z'));
 
-    renderApp('/return');
+    try {
+      mockOperationalSession();
+      fetchRentals.mockResolvedValue([{
+        id: 'RET-1',
+        status: 'Active',
+        date: '2026-09-01T08:00:00.000Z',
+        plannedReturnDate: '2026-09-02T08:00:00.000Z',
+        rentalEndAt: '2026-09-02T08:00:00.000Z',
+        duration: 1,
+        total: 100000,
+        customer: { name: 'Budi', phone: '08123456789' },
+        items: [{ id: 'item-1', name: 'Tenda Dome', qty: 1, price: 100000 }],
+        payment: { status: 'LUNAS', paidAmount: 100000, totalDue: 100000, remainingAmount: 0 },
+      }]);
 
-    expect(await screen.findByRole('heading', { name: 'Pengembalian' })).toBeInTheDocument();
-    fireEvent.click(await screen.findByText('Budi'));
-    fireEvent.change(screen.getByLabelText('Nominal denda'), { target: { value: '25000' } });
-    expect(screen.getByDisplayValue('25000')).toBeInTheDocument();
+      renderApp('/return');
 
-    fireEvent.change(screen.getAllByDisplayValue('Tenant Satu')[0], {
-      target: { value: 'tenant-2' },
-    });
+      expect(await screen.findByRole('heading', { name: 'Pengembalian' })).toBeInTheDocument();
+      fireEvent.click(await screen.findByText('Budi'));
+      fireEvent.change(screen.getByLabelText('Nominal denda'), { target: { value: '25000' } });
+      expect(screen.getByDisplayValue('25000')).toBeInTheDocument();
 
-    await waitFor(() => {
-      expect(screen.queryByDisplayValue('25000')).not.toBeInTheDocument();
-    });
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(screen.getByTestId('return-calendar-shell')).toBeInTheDocument();
+      fireEvent.change(screen.getAllByDisplayValue('Tenant Satu')[0], {
+        target: { value: 'tenant-2' },
+      });
+
+      await waitFor(() => {
+        expect(screen.queryByDisplayValue('25000')).not.toBeInTheDocument();
+      });
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(screen.getByTestId('return-calendar-shell')).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('loads each operational resource once for the resolved branch after a switch', async () => {
@@ -488,5 +521,178 @@ describe('application state orchestration', () => {
     expect(window.localStorage.getItem('avia_rental_inventory_view_mode')).toBe('list');
     expect(screen.queryByDisplayValue('Pelanggan Lama')).not.toBeInTheDocument();
     expect(screen.queryByText(/x 1$/)).not.toBeInTheDocument();
+  });
+
+  it('forwards activeTenantRole to History so tenant ownership controls delete visibility', async () => {
+    mockOperationalSession();
+    fetchRentalHistoryPage.mockResolvedValue({
+      items: [{
+        id: 'TX-APP-001',
+        status: 'Active',
+        date: '2026-09-01T08:00:00.000Z',
+        plannedReturnDate: '2026-09-02T08:00:00.000Z',
+        duration: 1.5,
+        subtotal: 150000,
+        total: 135000,
+        discount: { type: 'PERCENT', value: 10, amount: 15000 },
+        customer: { name: 'Sari', phone: '08123456789', guarantee: 'KTP', idNumber: '1234' },
+        items: [{ id: 'item-1', name: 'Tenda Dome', qty: 1, price: 100000 }],
+        payment: { status: 'LUNAS', method: 'TUNAI', paidAmount: 135000, remainingAmount: 0 },
+      }],
+      nextCursor: null,
+      summary: { totalTransactions: 1, activeTransactions: 1, returnedTransactions: 0, totalRevenue: 135000 },
+    });
+
+    renderApp('/history');
+
+    expect(await screen.findByTestId('history-status-TX-APP-001')).toBeInTheDocument();
+    expect(await screen.findAllByRole('button', { name: /hapus/i })).not.toHaveLength(0);
+
+    fireEvent.change(screen.getAllByDisplayValue('Tenant Satu')[0], {
+      target: { value: 'tenant-2' },
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: /hapus/i })).not.toBeInTheDocument();
+    });
+  });
+
+  it('passes explicit tenantId in branch creation and team management write payloads', async () => {
+    mockOperationalSession();
+    fetchCurrentTenantSubscriptionSummary.mockResolvedValue({
+      subscription: { status: 'active', plan: { name: 'Pro', pricePeriod: 'monthly' } },
+      tenantStatus: 'active',
+      tenantName: 'Tenant Satu',
+      usage: {},
+      features: { canManageBranches: true, canManageStaff: true, canUseFinancialRecap: true },
+    });
+    fetchTenantMemberships.mockResolvedValue([
+      { id: 'mem-1', userId: 'owner-1', username: 'owner', role: 'owner', status: 'active' },
+    ]);
+    fetchTenantUsers.mockResolvedValue([
+      { id: 'owner-1', username: 'owner' },
+      { id: 'user-2', username: 'staff.baru' },
+    ]);
+    fetchBranchAccess.mockResolvedValue([]);
+    createBranch.mockResolvedValue({ id: 'branch-new', code: 'selatan', name: 'Cabang Selatan', status: 'active' });
+    createTenantUserAccount.mockResolvedValue({ id: 'user-3', username: 'kasir.baru' });
+    createOrUpdateTenantMembership.mockResolvedValue({
+      id: 'mem-2',
+      userId: 'user-2',
+      username: 'staff.baru',
+      role: 'kasir',
+      status: 'active',
+    });
+    createOrUpdateBranchAccess.mockResolvedValue({
+      id: 'acc-1',
+      userId: 'user-2',
+      username: 'staff.baru',
+      branchId: 'branch-1',
+      branchName: 'Pusat',
+      branchCode: 'pusat',
+      role: 'kasir',
+    });
+
+    renderApp('/pengaturan?bagian=cabang');
+
+    fireEvent.change(await screen.findByPlaceholderText('contoh: pusat'), { target: { value: 'selatan' } });
+    fireEvent.change(screen.getByPlaceholderText('Toko Pusat'), { target: { value: 'Cabang Selatan' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Tambah Cabang' }));
+
+    await waitFor(() => {
+      expect(createBranch).toHaveBeenCalledWith({
+        code: 'selatan',
+        name: 'Cabang Selatan',
+        status: 'active',
+        tenantId: 'tenant-1',
+      });
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Tim & Akses/i }));
+
+    fireEvent.change(await screen.findByPlaceholderText('kasir.bandung'), { target: { value: 'kasir.baru' } });
+    fireEvent.change(screen.getByPlaceholderText('Minimal 8 karakter'), { target: { value: 'secret123' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Buat User Toko' }));
+
+    await waitFor(() => {
+      expect(createTenantUserAccount).toHaveBeenCalledWith({
+        username: 'kasir.baru',
+        password: 'secret123',
+        tenantRole: 'kasir',
+        tenantId: 'tenant-1',
+      });
+    });
+
+    const membershipSelect = screen.getAllByRole('option', { name: 'staff.baru' })[0].closest('select');
+    fireEvent.change(membershipSelect, { target: { value: 'user-2' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Tambah Membership' }));
+
+    await waitFor(() => {
+      expect(createOrUpdateTenantMembership).toHaveBeenCalledWith({
+        userId: 'user-2',
+        role: 'kasir',
+        status: 'active',
+        tenantId: 'tenant-1',
+      });
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Simpan Akses' }));
+
+    await waitFor(() => {
+      expect(createOrUpdateBranchAccess).toHaveBeenCalledWith(expect.objectContaining({
+        branchId: 'branch-1',
+        role: 'kasir',
+        tenantId: 'tenant-1',
+      }));
+    });
+  });
+
+  it('revalidates rental history after admin deletes a rental', async () => {
+    mockOperationalSession();
+    fetchRentalHistoryPage.mockResolvedValue({
+      items: [{
+        id: 'TX-DEL-001',
+        status: 'Active',
+        date: '2026-09-01T08:00:00.000Z',
+        plannedReturnDate: '2026-09-02T08:00:00.000Z',
+        duration: 1,
+        total: 100000,
+        customer: { name: 'Dina', phone: '08123456789', guarantee: 'KTP', idNumber: '999' },
+        items: [{ id: 'item-1', name: 'Tenda Dome', qty: 1, price: 100000 }],
+        payment: { status: 'LUNAS', method: 'TUNAI', paidAmount: 100000, remainingAmount: 0 },
+      }],
+      nextCursor: null,
+      summary: { totalTransactions: 1, activeTransactions: 1, returnedTransactions: 0, totalRevenue: 100000 },
+    });
+    verifyRentalDelete.mockResolvedValue({ verified: true });
+    deleteRentalByAdmin.mockResolvedValue({ deleted: true, id: 'TX-DEL-001' });
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+
+    try {
+      renderApp('/history');
+
+      expect(await screen.findByTestId('history-status-TX-DEL-001')).toBeInTheDocument();
+      const initialFetchCount = fetchRentalHistoryPage.mock.calls.length;
+
+      fireEvent.click(screen.getAllByRole('button', { name: /hapus/i })[0]);
+      fireEvent.change(await screen.findByPlaceholderText('Password admin'), { target: { value: 'adminpass' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Verifikasi Password' }));
+
+      fireEvent.change(await screen.findByPlaceholderText('Alasan penghapusan transaksi...'), { target: { value: 'Salah input' } });
+      fireEvent.change(screen.getByPlaceholderText('Ketik: HAPUS TX-DEL-001'), { target: { value: 'HAPUS TX-DEL-001' } });
+      fireEvent.click(screen.getAllByRole('button', { name: 'Hapus Riwayat' }).at(-1));
+
+      await waitFor(() => {
+        expect(deleteRentalByAdmin).toHaveBeenCalledWith('TX-DEL-001', {
+          reason: 'Salah input',
+          confirmationText: 'HAPUS TX-DEL-001',
+        });
+      });
+      await waitFor(() => {
+        expect(fetchRentalHistoryPage.mock.calls.length).toBeGreaterThan(initialFetchCount);
+      });
+    } finally {
+      confirmSpy.mockRestore();
+    }
   });
 });

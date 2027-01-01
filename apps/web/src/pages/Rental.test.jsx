@@ -310,4 +310,147 @@ describe('Rental page item picker', () => {
 
     expect(screen.queryAllByRole('button', { name: /ayu pratiwi/i })).toHaveLength(0);
   });
+
+  it('supports half-day decimal duration input and nominal/percent discount in checkout', async () => {
+    const onCheckout = vi.fn().mockResolvedValue({
+      id: 'RENTAL-HALF-DISC',
+      status: 'Active',
+      subtotal: 82500,
+      total: 74250,
+      discount: { type: 'PERCENT', value: 10, amount: 8250 },
+      payment: { status: 'LUNAS', paidAmount: 74250, remainingAmount: 0 },
+      customer: { name: 'Rina' },
+    });
+    renderRental({ onCheckout });
+
+    fireEvent.change(screen.getAllByLabelText(/nama customer/i)[0], {
+      target: { value: 'Rina' },
+    });
+    fireEvent.change(screen.getAllByPlaceholderText('0812...')[0], {
+      target: { value: '081299998888' },
+    });
+    fireEvent.click(within(screen.getByTestId('rental-inventory-row-item-1')).getByRole('button', { name: /tambah tenda dome 4p/i }));
+
+    fireEvent.change(screen.getAllByLabelText('Durasi Sewa (Hari)')[0], {
+      target: { value: '1.5' },
+    });
+    expect(screen.getAllByText(/Durasi terhitung: 1\.5 hari/i).length).toBeGreaterThan(0);
+
+    fireEvent.change(screen.getAllByLabelText('Jenis Diskon')[0], {
+      target: { value: 'PERCENT' },
+    });
+    fireEvent.change(screen.getAllByLabelText('Nilai Diskon')[0], {
+      target: { value: '10' },
+    });
+
+    // 55_000 * 1.5 = 82_500; 10% discount = 8_250; Total = 74_250
+    expect(screen.getAllByText('Rp 82.500').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('(-Rp 8.250)').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('Rp 74.250').length).toBeGreaterThan(0);
+
+    fireEvent.click(screen.getAllByRole('button', { name: /lanjut ke review/i })[0]);
+    expect(screen.getByRole('heading', { name: /konfirmasi & review sewa/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('checkbox', { name: /saya sudah cek data penyewa/i }));
+    fireEvent.click(screen.getByRole('button', { name: /lanjut ke pembayaran/i }));
+    fireEvent.click(screen.getByRole('button', { name: /simpan pembayaran & buat sewa/i }));
+
+    await waitFor(() => expect(onCheckout).toHaveBeenCalledTimes(1));
+    expect(onCheckout.mock.calls[0][0]).toMatchObject({
+      duration: 1.5,
+      discountType: 'PERCENT',
+      discountValue: 10,
+      initialPayment: {
+        status: 'LUNAS',
+        amount: 74250,
+      },
+    });
+  });
+
+  it('validates half-day duration step and discount limits before opening review', () => {
+    renderRental();
+
+    fireEvent.change(screen.getAllByLabelText(/nama customer/i)[0], {
+      target: { value: 'Rina' },
+    });
+    fireEvent.change(screen.getAllByPlaceholderText('0812...')[0], {
+      target: { value: '081299998888' },
+    });
+    fireEvent.click(within(screen.getByTestId('rental-inventory-row-item-1')).getByRole('button', { name: /tambah tenda dome 4p/i }));
+
+    fireEvent.change(screen.getAllByLabelText('Durasi Sewa (Hari)')[0], {
+      target: { value: '1.2' },
+    });
+    fireEvent.click(screen.getAllByRole('button', { name: /lanjut ke review/i })[0]);
+    expect(screen.getAllByText('Durasi sewa minimal 0,5 hari dengan kelipatan 0,5.').length).toBeGreaterThan(0);
+
+    fireEvent.change(screen.getAllByLabelText('Durasi Sewa (Hari)')[0], {
+      target: { value: '1' },
+    });
+    fireEvent.change(screen.getAllByLabelText('Jenis Diskon')[0], {
+      target: { value: 'NOMINAL' },
+    });
+    fireEvent.change(screen.getAllByLabelText('Nilai Diskon')[0], {
+      target: { value: '70000' },
+    });
+    fireEvent.click(screen.getAllByRole('button', { name: /lanjut ke review/i })[0]);
+    expect(screen.getAllByText('Diskon nominal tidak boleh melebihi subtotal.').length).toBeGreaterThan(0);
+  });
+
+  it('keeps initial payment modal open with inline error and same idempotencyKey when checkout fails (HIGH-09)', async () => {
+    const onCheckout = vi.fn()
+      .mockRejectedValueOnce(new Error('Stok berubah saat checkout'))
+      .mockResolvedValueOnce({
+        id: 'RENTAL-RETRY-OK',
+        status: 'Active',
+        total: 55000,
+        payment: { status: 'LUNAS', paidAmount: 55000, remainingAmount: 0 },
+        customer: { name: 'Budi' },
+      });
+
+    renderRental({ onCheckout });
+
+    fireEvent.change(screen.getAllByLabelText(/nama customer/i)[0], {
+      target: { value: 'Budi' },
+    });
+    fireEvent.change(screen.getAllByPlaceholderText('0812...')[0], {
+      target: { value: '081234567890' },
+    });
+    fireEvent.click(within(screen.getByTestId('rental-inventory-row-item-1')).getByRole('button', { name: /tambah tenda dome 4p/i }));
+    fireEvent.click(screen.getAllByRole('button', { name: /lanjut ke review/i })[0]);
+    fireEvent.click(screen.getByRole('checkbox', { name: /saya sudah cek data penyewa/i }));
+    fireEvent.click(screen.getByRole('button', { name: /lanjut ke pembayaran/i }));
+
+    const submitPaymentButton = screen.getByRole('button', { name: /simpan pembayaran & buat sewa/i });
+    fireEvent.click(submitPaymentButton);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Stok berubah saat checkout');
+    expect(screen.getByRole('dialog', { name: /konfirmasi pembayaran/i })).toBeInTheDocument();
+    expect(screen.getAllByLabelText(/nama customer/i)[0]).toHaveValue('Budi');
+
+    fireEvent.click(submitPaymentButton);
+
+    await waitFor(() => expect(onCheckout).toHaveBeenCalledTimes(2));
+    expect(onCheckout.mock.calls[0][0].initialPayment.idempotencyKey)
+      .toBe(onCheckout.mock.calls[1][0].initialPayment.idempotencyKey);
+  });
+
+  it('restores half-day duration and discount from draft storage', async () => {
+    vi.stubGlobal('confirm', vi.fn().mockReturnValue(true));
+    window.localStorage.setItem('avia_rental_draft_v1:user-1:tenant-1:branch-1', JSON.stringify({
+      customer: { name: 'Draft Half Day', phone: '0812000111' },
+      items: [{ id: 'item-1', qty: 1, notes: '' }],
+      duration: 0.5,
+      discountType: 'NOMINAL',
+      discountValue: 5000,
+    }));
+
+    renderRental();
+
+    expect(await screen.findAllByDisplayValue('Draft Half Day')).not.toHaveLength(0);
+    expect(screen.getAllByLabelText('Durasi Sewa (Hari)')[0]).toHaveValue(0.5);
+    expect(screen.getAllByLabelText('Nilai Diskon')[0]).toHaveValue(5000);
+    expect(screen.getAllByText(/Durasi terhitung: 0\.5 hari/i).length).toBeGreaterThan(0);
+    expect(screen.getAllByText('Rp 22.500').length).toBeGreaterThan(0);
+  });
 });

@@ -63,4 +63,33 @@ describe('RentalInitialPaymentModal', () => {
     expect(screen.getByText('Nominal DP harus lebih kecil dari total sewa.')).toBeInTheDocument();
     expect(onSubmit).not.toHaveBeenCalled();
   });
+
+  it('keeps the modal open, displays inline errors, and preserves idempotencyKey across retries', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    const onSubmit = vi.fn()
+      .mockRejectedValueOnce(new Error('Koneksi timeout'))
+      .mockResolvedValueOnce({});
+
+    const { rerender } = render(
+      <RentalInitialPaymentModal isOpen rental={{ total: 220000, customer: { name: 'Budi' } }} onClose={onClose} onSubmit={onSubmit} />,
+    );
+
+    const submitButton = screen.getByRole('button', { name: 'Simpan Pembayaran & Buat Sewa' });
+    await user.click(submitButton);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Koneksi timeout');
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Parent re-renders with a new object reference for the same rental summary
+    rerender(
+      <RentalInitialPaymentModal isOpen rental={{ total: 220000, customer: { name: 'Budi' } }} onClose={onClose} onSubmit={onSubmit} />,
+    );
+
+    await user.click(submitButton);
+
+    expect(onSubmit).toHaveBeenCalledTimes(2);
+    expect(onSubmit.mock.calls[0][0].idempotencyKey).toBe(onSubmit.mock.calls[1][0].idempotencyKey);
+    expect(onClose).toHaveBeenCalledOnce();
+  });
 });

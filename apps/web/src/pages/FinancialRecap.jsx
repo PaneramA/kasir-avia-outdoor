@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react'
 import { useSWRConfig } from 'swr'
 import useSWRInfinite from 'swr/infinite'
 import {
+  escapeCsvCell,
   formatCurrency,
   formatJakartaDateLabel,
   formatMonthLabel,
@@ -62,13 +63,6 @@ function triggerDownload(content, fileName, contentType) {
   link.click()
   document.body.removeChild(link)
   URL.revokeObjectURL(url)
-}
-
-function escapeCsvCell(value) {
-  const text = String(value ?? '')
-  return text.includes(',') || text.includes('"') || text.includes('\n')
-    ? `"${text.replace(/"/g, '""')}"`
-    : text
 }
 
 function exportCsv(recap) {

@@ -73,13 +73,95 @@ export function getPlannedReturnDate(rental) {
     return explicit;
   }
 
-  const startDate = toDate(rental?.date);
-  const duration = Number(rental?.duration || 0);
-  if (!startDate || !Number.isFinite(duration) || duration < 1) {
+  return computeEndDateForDuration(rental?.date, rental?.duration);
+}
+
+/** Compute end timestamp from a start date/string and positive duration in days (supports 0.5 steps). */
+export function computeEndDateForDuration(startValue, durationValue) {
+  const startDate = toDate(startValue);
+  const duration = Number(durationValue || 0);
+  if (!startDate || !Number.isFinite(duration) || duration <= 0) {
     return null;
   }
 
-  return new Date(startDate.getTime() + (Math.trunc(duration) * DAY_MS));
+  return new Date(startDate.getTime() + (duration * DAY_MS));
+}
+
+/** Snap a positive duration value to 0.5-day increments with a minimum of 0.5 days. */
+export function normalizeHalfDayDuration(value, fallback = 1) {
+  if (value === '' || value === null || value === undefined || typeof value === 'boolean') {
+    return fallback;
+  }
+
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    return fallback;
+  }
+
+  return Math.max(0.5, Math.round(parsed * 2) / 2);
+}
+
+/** Return true when value is >= 0.5 and an exact multiple of 0.5. */
+export function isValidHalfDayDuration(value) {
+  if (value === '' || value === null || value === undefined || typeof value === 'boolean') {
+    return false;
+  }
+
+  const parsed = Number(value);
+  return Number.isFinite(parsed)
+    && parsed >= 0.5
+    && Math.abs((parsed * 2) - Math.round(parsed * 2)) < 1e-9;
+}
+
+/** Compute subtotal, discount amount, and net total for rental items and duration. */
+export function calculateDiscountAndTotal({
+  items = [],
+  duration = 1,
+  discountType = 'NOMINAL',
+  discountValue = 0,
+} = {}) {
+  const safeItems = Array.isArray(items) ? items : [];
+  const parsedDuration = Number(duration);
+  const safeDuration = Number.isFinite(parsedDuration) && parsedDuration > 0 ? parsedDuration : 0;
+  const subtotal = Math.round(
+    safeItems.reduce(
+      (sum, item) => sum + (Math.max(0, Number(item?.price || 0) || 0) * Math.max(0, Number(item?.qty || 0) || 0)),
+      0,
+    ) * safeDuration,
+  );
+
+  const normalizedType = String(discountType || 'NOMINAL').trim().toUpperCase() === 'PERCENT'
+    ? 'PERCENT'
+    : 'NOMINAL';
+  const parsedValue = Number(discountValue);
+  const safeValue = Number.isFinite(parsedValue) && parsedValue > 0 ? parsedValue : 0;
+
+  if (normalizedType === 'PERCENT') {
+    const exceedsPercent = safeValue > 100;
+    const clampedPercent = Math.min(100, Math.max(0, safeValue));
+    const discountAmount = Math.min(subtotal, Math.max(0, Math.round((subtotal * clampedPercent) / 100)));
+
+    return {
+      subtotal,
+      discountType: 'PERCENT',
+      discountValue: clampedPercent,
+      discountAmount,
+      total: Math.max(0, subtotal - discountAmount),
+      exceedsSubtotal: false,
+      exceedsPercent,
+    };
+  }
+
+  const discountAmount = Math.max(0, Math.round(safeValue));
+  return {
+    subtotal,
+    discountType: 'NOMINAL',
+    discountValue: discountAmount,
+    discountAmount,
+    total: Math.max(0, subtotal - discountAmount),
+    exceedsSubtotal: discountAmount > subtotal,
+    exceedsPercent: false,
+  };
 }
 
 export function getRentalReturnTimelineDate(rental) {
@@ -145,7 +227,7 @@ export function formatLateDuration(ms) {
 export function getDailyRate(rental) {
   const duration = Number(rental?.duration || 0);
   const total = Number(rental?.total || 0);
-  if (!Number.isFinite(duration) || duration < 1 || !Number.isFinite(total)) {
+  if (!Number.isFinite(duration) || duration <= 0 || !Number.isFinite(total)) {
     return 0;
   }
 

@@ -6,6 +6,7 @@ import {
   onboardTenantSchema,
   processReturnSchema,
   updateItemSchema,
+  updateRentalSchema,
   updateTenantSettingsSchema,
   updatePlanSchema,
   updateTenantSubscriptionSchema,
@@ -87,6 +88,18 @@ describe('API validation schemas', () => {
       ...baseRental,
       initialPayment: { status: 'BELUM_BAYAR' },
     }).initialPayment).toMatchObject({ status: 'BELUM_BAYAR', method: 'TUNAI' });
+
+    expect(createRentalSchema.parse({
+      ...baseRental,
+      discountType: 'PERCENT',
+      discountValue: 100,
+      initialPayment: {
+        status: 'LUNAS',
+        method: 'TUNAI',
+        amount: 0,
+        idempotencyKey: 'initial-payment-free-1',
+      },
+    }).initialPayment).toMatchObject({ status: 'LUNAS', amount: 0 });
   });
 
   it('validates independent rental payment payloads', () => {
@@ -112,6 +125,7 @@ describe('API validation schemas', () => {
     })).toEqual({
       rentalId: 'rental-1',
       applyLateFee: true,
+      lateFeeMode: 'NOMINAL',
       lateFeeAmount: 110_000,
       returnNotes: 'Dikembalikan lengkap',
     });
@@ -124,9 +138,97 @@ describe('API validation schemas', () => {
     })).toEqual({
       rentalId: 'rental-legacy',
       applyLateFee: true,
+      lateFeeMode: 'NOMINAL',
       lateFeeAmount: 75_000,
       returnNotes: '',
     });
+  });
+
+  it('validates percent late fee options on processReturnSchema', () => {
+    expect(processReturnSchema.parse({
+      rentalId: 'rental-percent',
+      applyLateFee: true,
+      lateFeeMode: 'PERCENT',
+      lateFeePercent: '25',
+    })).toEqual({
+      rentalId: 'rental-percent',
+      applyLateFee: true,
+      lateFeeMode: 'PERCENT',
+      lateFeePercent: 25,
+      returnNotes: '',
+    });
+
+    expect(processReturnSchema.safeParse({
+      rentalId: 'rental-percent',
+      applyLateFee: true,
+      lateFeeMode: 'PERCENT',
+    }).success).toBe(false);
+
+    expect(processReturnSchema.safeParse({
+      rentalId: 'rental-percent',
+      applyLateFee: true,
+      lateFeeMode: 'PERCENT',
+      lateFeePercent: 10001,
+    }).success).toBe(false);
+  });
+
+  it('supports half-day durations and nominal/percent discounts on createRentalSchema and updateRentalSchema', () => {
+    const baseRental = {
+      customer: { name: 'Fuad', phone: '0812' },
+      items: [{ id: 'item-1', qty: 1 }],
+    };
+
+    expect(createRentalSchema.parse({
+      ...baseRental,
+      duration: '1.5',
+      discountType: 'PERCENT',
+      discountValue: '15.5',
+    })).toMatchObject({
+      duration: 1.5,
+      discountType: 'PERCENT',
+      discountValue: 15.5,
+    });
+
+    expect(updateRentalSchema.parse({
+      editReason: 'Ubah durasi setengah hari',
+      ...baseRental,
+      duration: 0.5,
+      discountType: 'NOMINAL',
+      discountValue: 10_000,
+    })).toMatchObject({
+      duration: 0.5,
+      discountType: 'NOMINAL',
+      discountValue: 10_000,
+    });
+
+    for (const invalidDuration of [0, 0.25, 1.3, -0.5]) {
+      expect(createRentalSchema.safeParse({ ...baseRental, duration: invalidDuration }).success).toBe(false);
+      expect(updateRentalSchema.safeParse({ editReason: 'Valid reason', ...baseRental, duration: invalidDuration }).success).toBe(false);
+    }
+
+    const tooHighPercent = createRentalSchema.safeParse({
+      ...baseRental,
+      duration: 1,
+      discountType: 'PERCENT',
+      discountValue: 101,
+    });
+    expect(tooHighPercent.success).toBe(false);
+    expect(tooHighPercent.error.issues[0].message).toBe('Persentase diskon maksimal 100%.');
+
+    expect(updateRentalSchema.safeParse({
+      editReason: 'Valid reason',
+      ...baseRental,
+      duration: 1,
+      discountType: 'PERCENT',
+      discountValue: 105,
+    }).success).toBe(false);
+
+    expect(createRentalSchema.safeParse({
+      ...baseRental,
+      duration: 1,
+      discountType: 'NOMINAL',
+      discountValue: -1,
+    }).success).toBe(false);
   });
 
   it('rejects conflicting legacy and current late-fee fields', () => {

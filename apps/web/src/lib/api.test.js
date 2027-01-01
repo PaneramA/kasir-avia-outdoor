@@ -144,8 +144,8 @@ describe('web API client state and requests', () => {
     const api = await loadApi();
 
     await expect(api.fetchRentals()).resolves.toEqual([
-      { id: 'r1', status: 'Returned' },
-      { id: 'r2', status: 'Active' },
+      { id: 'r1', status: 'Returned', subtotal: 0, discount: { type: 'NOMINAL', value: 0, amount: 0 } },
+      { id: 'r2', status: 'Active', subtotal: 0, discount: { type: 'NOMINAL', value: 0, amount: 0 } },
     ]);
   });
 
@@ -234,7 +234,12 @@ describe('web API client state and requests', () => {
     api.setActiveTenantContext({ tenantId: 'tenant-1', branchId: 'branch-1' });
 
     await expect(api.updateRental('rental-1', { editReason: 'Tambah barang' }))
-      .resolves.toEqual({ id: 'rental-1', status: 'Active' });
+      .resolves.toEqual({
+        id: 'rental-1',
+        status: 'Active',
+        subtotal: 0,
+        discount: { type: 'NOMINAL', value: 0, amount: 0 },
+      });
     expect(fetch).toHaveBeenCalledWith(
       'http://localhost:4000/api/rentals/rental-1',
       expect.objectContaining({
@@ -299,5 +304,81 @@ describe('web API client state and requests', () => {
     expect(api.resolveApiAssetUrl('data:image/png;base64,abc'))
       .toBe('data:image/png;base64,abc');
     expect(api.resolveApiAssetUrl('')).toBe('');
+  });
+
+  it('does not clear session or emit auth expiry on 401 when message is Invalid password', async () => {
+    localStorage.setItem('avia_api_token', 'token-active');
+    localStorage.setItem('avia_api_user', JSON.stringify({ id: 'user-1', role: 'kasir' }));
+    fetch
+      .mockResolvedValueOnce(jsonResponse(null, { ok: false, status: 401, message: 'Invalid password' }))
+      .mockResolvedValueOnce(jsonResponse(null, { ok: false, status: 401, message: 'Invalid password' }));
+    const expiredListener = vi.fn();
+    window.addEventListener('avia-auth-expired', expiredListener);
+    const api = await loadApi();
+
+    await expect(api.verifyRentalDelete('rental-1', 'wrong')).rejects.toThrow('Invalid password');
+    expect(api.getStoredSession()).toEqual({
+      token: 'token-active',
+      user: { id: 'user-1', role: 'kasir' },
+    });
+    expect(expiredListener).not.toHaveBeenCalled();
+
+    const file = new File(['raw'], 'foto.png', { type: 'image/png' });
+    await expect(api.uploadItemImage(file)).rejects.toThrow('Invalid password');
+    expect(api.getStoredSession()).toEqual({
+      token: 'token-active',
+      user: { id: 'user-1', role: 'kasir' },
+    });
+    expect(expiredListener).not.toHaveBeenCalled();
+  });
+
+  it('normalizes rental subtotal and discount fields including legacy fallbacks', async () => {
+    localStorage.setItem('avia_api_token', 'token-1');
+    fetch.mockResolvedValue(jsonResponse([
+      {
+        id: 'r-percent',
+        status: 'active',
+        subtotal: 200000,
+        total: 180000,
+        discount: { type: 'percent', value: 10, amount: 20000 },
+      },
+      {
+        id: 'r-legacy-discount',
+        status: 'active',
+        subtotal: null,
+        total: 85000,
+        discount: { type: 'NOMINAL', value: 15000, amount: 15000 },
+      },
+      {
+        id: 'r-legacy-plain',
+        status: 'returned',
+        total: 50000,
+      },
+    ]));
+    const api = await loadApi();
+
+    await expect(api.fetchRentals()).resolves.toEqual([
+      expect.objectContaining({
+        id: 'r-percent',
+        status: 'Active',
+        subtotal: 200000,
+        total: 180000,
+        discount: { type: 'PERCENT', value: 10, amount: 20000 },
+      }),
+      expect.objectContaining({
+        id: 'r-legacy-discount',
+        status: 'Active',
+        subtotal: 100000,
+        total: 85000,
+        discount: { type: 'NOMINAL', value: 15000, amount: 15000 },
+      }),
+      expect.objectContaining({
+        id: 'r-legacy-plain',
+        status: 'Returned',
+        subtotal: 50000,
+        total: 50000,
+        discount: { type: 'NOMINAL', value: 0, amount: 0 },
+      }),
+    ]);
   });
 });

@@ -1,5 +1,6 @@
 import { APP_BRAND, resolveAppBrandName } from './brand';
 import { buildReceiptViewModel } from './receiptViewModel';
+import { getPlannedReturnDate } from './rentalTime';
 
 const DEFAULT_STORE_NAME = APP_BRAND.name;
 
@@ -59,22 +60,7 @@ export const formatDateTime = (value) => new Date(value).toLocaleString('id-ID',
 
 export const getReceiptTotal = (rental) => toNumber(rental?.finalTotal ?? rental?.total);
 
-export const getReceiptDueDate = (rental) => {
-    const explicitDueDate = new Date(rental?.plannedReturnDate || '');
-    if (!Number.isNaN(explicitDueDate.getTime())) {
-        return explicitDueDate;
-    }
-
-    const startDate = new Date(rental?.date || '');
-    const duration = toNumber(rental?.duration);
-    if (Number.isNaN(startDate.getTime()) || duration < 1) {
-        return null;
-    }
-
-    const dueDate = new Date(startDate);
-    dueDate.setDate(dueDate.getDate() + duration);
-    return dueDate;
-};
+export const getReceiptDueDate = (rental) => getPlannedReturnDate(rental);
 
 export function resolveReceiptProfile(options = {}) {
     const merged = {
@@ -129,6 +115,13 @@ export function buildReceiptWhatsAppText(rental, options = {}) {
         `${charge.label}: ${formatCurrency(charge.amount)}`
     ));
 
+    const discountLines = receiptModel.discountAmount > 0
+        ? [
+            `Subtotal Item: ${formatCurrency(receiptModel.itemsSubtotal)}`,
+            `${receiptModel.discountLabel}: -${formatCurrency(receiptModel.discountAmount)}`,
+        ]
+        : [];
+
     return [
         `*${storeName} - Receipt Sewa*`,
         ...profile.addressLines,
@@ -145,6 +138,7 @@ export function buildReceiptWhatsAppText(rental, options = {}) {
         'Item:',
         ...itemLines,
         '',
+        ...discountLines,
         `Subtotal Sewa: ${formatCurrency(receiptModel.baseSubtotal)}`,
         ...chargeLines,
         `*TOTAL: ${formatCurrency(receiptModel.invoiceTotal)}*`,
@@ -269,6 +263,8 @@ export function buildReceiptPrintHtml(rental, options = {}) {
   </div>
 
   <div class="summary">
+    ${receiptModel.discountAmount > 0 ? `<p class="summary-line">Subtotal Item: ${escapeHtml(formatCurrency(receiptModel.itemsSubtotal))}</p>
+    <p class="summary-line">${escapeHtml(receiptModel.discountLabel)}: -${escapeHtml(formatCurrency(receiptModel.discountAmount))}</p>` : ''}
     <p class="summary-line">Subtotal Sewa: ${escapeHtml(formatCurrency(receiptModel.baseSubtotal))}</p>
     ${chargeRows}
     <p class="summary-line summary-total"><strong>TOTAL: ${escapeHtml(formatCurrency(receiptModel.invoiceTotal))}</strong></p>

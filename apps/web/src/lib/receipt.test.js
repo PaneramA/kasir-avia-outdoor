@@ -1,6 +1,10 @@
 // @vitest-environment jsdom
 
+import '@testing-library/jest-dom/vitest';
+import React from 'react';
+import { render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import ReceiptModal from '../components/ReceiptModal.jsx';
 import {
   buildReceiptPrintHtml,
   buildReceiptWhatsAppText,
@@ -116,5 +120,63 @@ describe('receipt generation', () => {
     const open = vi.spyOn(window, 'open').mockReturnValue({});
     openReceiptWhatsApp(rental);
     expect(open.mock.calls[0][0]).toMatch(/^https:\/\/wa\.me\/6281234567890\?text=/);
+  });
+
+  it('derives due dates accurately for half-day decimal durations', () => {
+    expect(getReceiptDueDate({ date: '2026-07-01T10:00:00Z', duration: 0.5 }).toISOString())
+      .toBe('2026-07-01T22:00:00.000Z');
+    expect(getReceiptDueDate({ date: '2026-07-01T10:00:00Z', duration: 1.5 }).toISOString())
+      .toBe('2026-07-02T22:00:00.000Z');
+    expect(getReceiptDueDate({ date: '2026-07-01T10:00:00Z', duration: 0 })).toBeNull();
+  });
+
+  it('renders discount breakdown in WhatsApp text, printable HTML, and ReceiptModal only when discount > 0', () => {
+    const discountedRental = {
+      ...rental,
+      duration: 1.5,
+      subtotal: 150_000,
+      total: 135_000,
+      discount: { type: 'PERCENT', value: 10, amount: 15_000 },
+      items: [{ id: 'item-1', name: 'Tenda', qty: 2, price: 50_000 }],
+      payment: { status: 'LUNAS', method: 'QRIS', paidAmount: 135_000 },
+    };
+
+    const plainWa = buildReceiptWhatsAppText(rental);
+    expect(plainWa).not.toContain('Subtotal Item');
+    expect(plainWa).not.toContain('Diskon');
+
+    const waText = buildReceiptWhatsAppText(discountedRental);
+    expect(waText).toContain('Durasi: 1.5 hari');
+    expect(waText).toContain('Subtotal Item: Rp 150.000');
+    expect(waText).toContain('Diskon (10%): -Rp 15.000');
+    expect(waText).toContain('Subtotal Sewa: Rp 135.000');
+    expect(waText.indexOf('Subtotal Item')).toBeLessThan(waText.indexOf('Diskon'));
+    expect(waText.indexOf('Diskon')).toBeLessThan(waText.indexOf('Subtotal Sewa'));
+
+    const plainHtml = buildReceiptPrintHtml(rental);
+    expect(plainHtml).not.toContain('Subtotal Item');
+    expect(plainHtml).not.toContain('Diskon');
+
+    const html = buildReceiptPrintHtml(discountedRental);
+    expect(html).toContain('Durasi: 1.5 hari');
+    expect(html).toContain('Subtotal Item: Rp 150.000');
+    expect(html).toContain('Diskon (10%): -Rp 15.000');
+    expect(html).toContain('Subtotal Sewa: Rp 135.000');
+
+    render(
+      React.createElement(ReceiptModal, {
+        isOpen: true,
+        rental: discountedRental,
+        onClose: vi.fn(),
+        onPrint: vi.fn(),
+        onShareWhatsApp: vi.fn(),
+      }),
+    );
+
+    expect(screen.getByText('Durasi: 1.5 hari')).toBeInTheDocument();
+    expect(screen.getByText('Subtotal Item')).toBeInTheDocument();
+    expect(screen.getByText('Diskon (10%)')).toBeInTheDocument();
+    expect(screen.getByText('-Rp 15.000')).toBeInTheDocument();
+    expect(screen.getByText('Subtotal Sewa')).toBeInTheDocument();
   });
 });

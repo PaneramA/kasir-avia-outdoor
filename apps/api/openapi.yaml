@@ -7,10 +7,69 @@ servers:
 paths:
   /health:
     get:
-      summary: Health check
+      summary: Health check (service and database readiness)
       responses:
         '200':
-          description: OK
+          description: Service and database are ready
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  service:
+                    type: string
+                  database:
+                    type: string
+                    enum: [ok]
+                  timestamp:
+                    type: string
+                    format: date-time
+        '503':
+          description: Database readiness check failed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+                  service:
+                    type: string
+                  database:
+                    type: string
+                    enum: [error]
+                  timestamp:
+                    type: string
+                    format: date-time
+  /uploads/item-images/{filePath}:
+    get:
+      summary: Serve uploaded WebP item image
+      parameters:
+        - in: path
+          name: filePath
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: WebP image asset
+        '404':
+          description: Image not found
+    head:
+      summary: Check uploaded WebP item image metadata
+      parameters:
+        - in: path
+          name: filePath
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Image headers
+        '404':
+          description: Image not found
   /api/auth/login:
     post:
       summary: Login and get JWT
@@ -31,6 +90,8 @@ paths:
           description: Login success
         '401':
           description: Invalid username or password
+        '403':
+          description: Account awaiting tenant approval
         '429':
           description: Too many login attempts
   /api/auth/me:
@@ -38,6 +99,12 @@ paths:
       summary: Get current authenticated user
       security:
         - bearerAuth: []
+      responses:
+        '200':
+          description: OK
+  /api/public/tenants:
+    get:
+      summary: List active public tenants
       responses:
         '200':
           description: OK
@@ -49,13 +116,73 @@ paths:
       responses:
         '200':
           description: OK
+  /api/admin/tenants/onboard:
     post:
-      summary: Create tenant (superuser only)
+      summary: Onboard a new tenant, initial branch, owner account, and subscription (superuser only)
       security:
         - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [storeName, ownerUsername, ownerPassword, planId]
+              properties:
+                storeName:
+                  type: string
+                storeSlug:
+                  type: string
+                tenantStatus:
+                  type: string
+                  enum: [active, suspended]
+                ownerUsername:
+                  type: string
+                ownerPassword:
+                  type: string
+                initialBranchCode:
+                  type: string
+                initialBranchName:
+                  type: string
+                planId:
+                  type: string
+                subscriptionStatus:
+                  type: string
+                  enum: [trial, active, suspended, expired]
+                startsAt:
+                  type: string
+                  format: date-time
+                endsAt:
+                  type: string
+                  format: date-time
+                  nullable: true
+                graceEndsAt:
+                  type: string
+                  format: date-time
+                  nullable: true
+                billingNotes:
+                  type: string
       responses:
         '201':
-          description: Created
+          description: Onboarded
+        '400':
+          description: Validation error
+        '403':
+          description: Forbidden
+        '409':
+          description: Tenant or username conflict
+  /api/tenants/current/subscription:
+    get:
+      summary: Get subscription summary for scoped tenant
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantHeader'
+      responses:
+        '200':
+          description: OK
+        '400':
+          description: Explicit tenant scope is required
   /api/tenants/{tenantId}:
     patch:
       summary: Update tenant profile/status (superuser only)
@@ -70,6 +197,153 @@ paths:
       responses:
         '200':
           description: Updated
+    delete:
+      summary: Delete tenant with password and name confirmation (superuser only)
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: tenantId
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password, confirmationText]
+              properties:
+                password:
+                  type: string
+                confirmationText:
+                  type: string
+      responses:
+        '200':
+          description: Deleted
+        '400':
+          description: Invalid confirmation text
+        '403':
+          description: Forbidden or invalid password
+        '404':
+          description: Tenant not found
+  /api/plans:
+    get:
+      summary: List subscription plans (superuser only)
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: OK
+        '403':
+          description: Forbidden
+    post:
+      summary: Create subscription plan (superuser only)
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code, name]
+              properties:
+                code:
+                  type: string
+                name:
+                  type: string
+                description:
+                  type: string
+                priceAmount:
+                  type: integer
+                pricePeriod:
+                  type: string
+                  enum: [monthly, yearly, custom]
+                status:
+                  type: string
+                  enum: [active, inactive]
+                features:
+                  type: array
+                  items:
+                    type: object
+      responses:
+        '201':
+          description: Created
+        '403':
+          description: Forbidden
+  /api/plans/{planId}:
+    patch:
+      summary: Update subscription plan (superuser only)
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: planId
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Updated
+        '403':
+          description: Forbidden
+        '404':
+          description: Plan not found
+  /api/subscriptions:
+    get:
+      summary: List tenant subscriptions (superuser only)
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: OK
+        '403':
+          description: Forbidden
+  /api/subscriptions/{tenantId}:
+    patch:
+      summary: Update tenant subscription (superuser only)
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: tenantId
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                planId:
+                  type: string
+                status:
+                  type: string
+                  enum: [trial, active, suspended, expired]
+                startsAt:
+                  type: string
+                  format: date-time
+                endsAt:
+                  type: string
+                  format: date-time
+                  nullable: true
+                graceEndsAt:
+                  type: string
+                  format: date-time
+                  nullable: true
+                billingNotes:
+                  type: string
+      responses:
+        '200':
+          description: Updated
+        '403':
+          description: Forbidden
+        '404':
+          description: Tenant or plan not found
   /api/branches:
     get:
       summary: List branches accessible by current user
@@ -85,7 +359,7 @@ paths:
         '200':
           description: OK
     post:
-      summary: Create branch (admin only)
+      summary: Create branch (tenant manager only)
       security:
         - bearerAuth: []
       responses:
@@ -93,7 +367,7 @@ paths:
           description: Created
   /api/branches/{branchId}:
     patch:
-      summary: Update branch (admin only)
+      summary: Update branch (tenant manager only)
       security:
         - bearerAuth: []
       parameters:
@@ -110,13 +384,19 @@ paths:
       summary: Get active branch settings
       security:
         - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantHeader'
+        - $ref: '#/components/parameters/BranchHeader'
       responses:
         '200':
           description: OK
     patch:
-      summary: Update active branch settings (admin only)
+      summary: Update active branch settings (tenant manager only)
       security:
         - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantHeader'
+        - $ref: '#/components/parameters/BranchHeader'
       responses:
         '200':
           description: Updated
@@ -135,7 +415,7 @@ paths:
         '200':
           description: OK
     patch:
-      summary: Update branch settings by branchId (admin only)
+      summary: Update branch settings by branchId (tenant manager only)
       security:
         - bearerAuth: []
       parameters:
@@ -149,7 +429,7 @@ paths:
           description: Updated
   /api/tenant-memberships:
     get:
-      summary: List tenant memberships (admin only)
+      summary: List tenant memberships (tenant manager only)
       security:
         - bearerAuth: []
       parameters:
@@ -162,7 +442,7 @@ paths:
         '200':
           description: OK
     post:
-      summary: Upsert tenant membership (admin only)
+      summary: Upsert tenant membership (tenant manager only)
       security:
         - bearerAuth: []
       responses:
@@ -170,7 +450,7 @@ paths:
           description: Created
   /api/tenant-memberships/{membershipId}:
     patch:
-      summary: Update tenant membership (admin only)
+      summary: Update tenant membership (tenant manager only)
       security:
         - bearerAuth: []
       parameters:
@@ -184,7 +464,7 @@ paths:
           description: Updated
   /api/branch-access:
     get:
-      summary: List branch access (admin only)
+      summary: List branch access (tenant manager only)
       security:
         - bearerAuth: []
       parameters:
@@ -197,7 +477,7 @@ paths:
         '200':
           description: OK
     post:
-      summary: Upsert branch access (admin only)
+      summary: Upsert branch access (tenant manager only)
       security:
         - bearerAuth: []
       responses:
@@ -205,7 +485,7 @@ paths:
           description: Created
   /api/branch-access/{accessId}:
     delete:
-      summary: Delete branch access (admin only)
+      summary: Delete branch access (tenant manager only)
       security:
         - bearerAuth: []
       parameters:
@@ -222,13 +502,17 @@ paths:
       summary: Get current tenant settings
       security:
         - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantHeader'
       responses:
         '200':
           description: OK
     patch:
-      summary: Update current tenant settings (admin only)
+      summary: Update current tenant settings (tenant manager only)
       security:
         - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantHeader'
       responses:
         '200':
           description: Updated
@@ -247,7 +531,7 @@ paths:
         '200':
           description: OK
     patch:
-      summary: Update tenant settings by tenantId (admin only)
+      summary: Update tenant settings by tenantId (tenant manager only)
       security:
         - bearerAuth: []
       parameters:
@@ -261,7 +545,29 @@ paths:
           description: Updated
   /api/schema:
     get:
-      summary: Database schema summary
+      summary: Database schema summary (superuser only)
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: OK
+        '401':
+          description: Unauthorized
+        '403':
+          description: Forbidden
+  /api/dashboard/summary:
+    get:
+      summary: Get branch dashboard KPI summary and recent rentals
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantHeader'
+        - $ref: '#/components/parameters/BranchHeader'
+        - in: query
+          name: recentStatus
+          required: false
+          schema:
+            type: string
       responses:
         '200':
           description: OK
@@ -280,9 +586,23 @@ paths:
       responses:
         '201':
           description: Created
+  /api/categories/{name}:
+    delete:
+      summary: Delete category (tenant manager only)
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: name
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Deleted
   /api/customers:
     get:
-      summary: List/search customers
+      summary: List/search customers in active branch
       security:
         - bearerAuth: []
       parameters:
@@ -291,17 +611,50 @@ paths:
           required: false
           schema:
             type: string
+        - in: query
+          name: page
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+        - in: query
+          name: limit
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 50
       responses:
         '200':
           description: OK
-  /api/categories/{name}:
-    delete:
-      summary: Delete category
+    post:
+      summary: Create or upsert customer in active branch
+      security:
+        - bearerAuth: []
+      responses:
+        '201':
+          description: Created or updated
+  /api/customers/{id}:
+    patch:
+      summary: Update customer in active branch
       security:
         - bearerAuth: []
       parameters:
         - in: path
-          name: name
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Updated
+    delete:
+      summary: Delete customer in active branch (tenant manager only)
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
           required: true
           schema:
             type: string
@@ -323,6 +676,63 @@ paths:
       responses:
         '201':
           description: Created
+  /api/items/page:
+    get:
+      summary: List paginated items in active branch
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: query
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: cursor
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: limit
+          required: false
+          schema:
+            type: integer
+        - in: query
+          name: status
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OK
+  /api/items/images:
+    post:
+      summary: Upload and process an item image into WebP detail and thumbnail assets
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/TenantHeader'
+        - $ref: '#/components/parameters/BranchHeader'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [image]
+              properties:
+                image:
+                  type: string
+                  format: binary
+      responses:
+        '201':
+          description: Uploaded and processed
+        '400':
+          description: Invalid multipart payload or missing image
+        '413':
+          description: Image file too large
+        '415':
+          description: Unsupported image type
   /api/items/{id}:
     patch:
       summary: Update item
@@ -337,8 +747,472 @@ paths:
       responses:
         '200':
           description: Updated
+        '409':
+          description: Optimistic concurrency conflict
     delete:
-      summary: Delete item
+      summary: Archive item (tenant manager only)
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Archived
+  /api/items/{id}/restore:
+    post:
+      summary: Restore archived item (tenant manager only)
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Restored
+  /api/rentals:
+    get:
+      summary: List rentals
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: status
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OK
+    post:
+      summary: Create rental (supports 0.5-day duration steps, nominal/percent discount, and optional initial payment)
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [customer, items]
+              properties:
+                customer:
+                  type: object
+                identityCardHeld:
+                  type: boolean
+                items:
+                  type: array
+                  items:
+                    type: object
+                duration:
+                  type: number
+                  minimum: 0.5
+                  multipleOf: 0.5
+                discountType:
+                  type: string
+                  enum: [NOMINAL, PERCENT]
+                discountValue:
+                  type: number
+                  minimum: 0
+                rentalStartAt:
+                  type: string
+                  format: date-time
+                rentalEndAt:
+                  type: string
+                  format: date-time
+                initialPayment:
+                  type: object
+      responses:
+        '201':
+          description: Created
+        '400':
+          description: Validation error
+        '409':
+          description: Insufficient stock or archived item
+  /api/rentals/history:
+    get:
+      summary: List paginated rental history
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: status
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: q
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: startDate
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: endDate
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: cursor
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: limit
+          required: false
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: OK
+  /api/rentals/calendar:
+    get:
+      summary: List rentals for return calendar view
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: startDate
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: endDate
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: search
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: status
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OK
+  /api/rentals/{id}:
+    patch:
+      summary: Update active rental details, items, duration, or discount
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [editReason, customer, items]
+              properties:
+                editReason:
+                  type: string
+                customer:
+                  type: object
+                identityCardHeld:
+                  type: boolean
+                items:
+                  type: array
+                  items:
+                    type: object
+                duration:
+                  type: number
+                  minimum: 0.5
+                  multipleOf: 0.5
+                discountType:
+                  type: string
+                  enum: [NOMINAL, PERCENT]
+                discountValue:
+                  type: number
+                  minimum: 0
+                rentalStartAt:
+                  type: string
+                  format: date-time
+                rentalEndAt:
+                  type: string
+                  format: date-time
+      responses:
+        '200':
+          description: Updated
+        '400':
+          description: Validation error
+        '404':
+          description: Rental not found
+    delete:
+      summary: Soft-delete rental after manager password verification (tenant manager only)
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason, confirmationText]
+              properties:
+                reason:
+                  type: string
+                confirmationText:
+                  type: string
+      responses:
+        '200':
+          description: Deleted
+        '400':
+          description: Missing verification or invalid confirmation text
+        '403':
+          description: Forbidden
+        '404':
+          description: Rental not found
+  /api/rentals/{id}/payments:
+    post:
+      summary: Record an idempotent rental payment
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount, method, idempotencyKey]
+              properties:
+                amount:
+                  type: integer
+                  minimum: 1
+                method:
+                  type: string
+                  enum: [TUNAI, QRIS, BANK]
+                paidAt:
+                  type: string
+                  format: date-time
+                note:
+                  type: string
+                idempotencyKey:
+                  type: string
+      responses:
+        '200':
+          description: Existing idempotent payment returned
+        '201':
+          description: Payment recorded
+        '400':
+          description: Validation error
+        '404':
+          description: Rental not found
+  /api/rentals/{id}/delete-verify:
+    post:
+      summary: Verify manager password before deleting rental (tenant manager only)
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password]
+              properties:
+                password:
+                  type: string
+      responses:
+        '200':
+          description: Password verified
+        '403':
+          description: Forbidden or invalid password
+        '404':
+          description: Rental not found
+  /api/returns:
+    get:
+      summary: List return records
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: OK
+    post:
+      summary: Process return (supports optional nominal or percent late fee)
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [rentalId]
+              properties:
+                rentalId:
+                  type: string
+                applyLateFee:
+                  type: boolean
+                lateFeeMode:
+                  type: string
+                  enum: [NOMINAL, PERCENT]
+                lateFeeAmount:
+                  type: integer
+                  minimum: 0
+                lateFeePercent:
+                  type: number
+                  minimum: 0
+                returnNotes:
+                  type: string
+      responses:
+        '200':
+          description: Processed
+        '400':
+          description: Validation or unpaid rental error
+  /api/financial/recap:
+    get:
+      summary: Get paginated financial recap for active branch (requires financial recap plan feature)
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: startDate
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: endDate
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: cursor
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: limit
+          required: false
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: OK
+        '403':
+          description: Feature not available in current plan
+  /api/expenses:
+    get:
+      summary: List paginated branch expenses (requires financial recap plan feature)
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: startDate
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: endDate
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: q
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: cursor
+          required: false
+          schema:
+            type: string
+        - in: query
+          name: limit
+          required: false
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: OK
+        '403':
+          description: Feature not available in current plan
+    post:
+      summary: Create branch expense (tenant manager only, requires financial recap plan feature)
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [date, category, description, amount]
+              properties:
+                date:
+                  type: string
+                category:
+                  type: string
+                description:
+                  type: string
+                amount:
+                  type: integer
+                  minimum: 0
+                paymentMethod:
+                  type: string
+                  enum: [QRIS, BANK, TUNAI, LAINNYA]
+                notes:
+                  type: string
+      responses:
+        '201':
+          description: Created
+        '403':
+          description: Forbidden or feature not available
+  /api/expenses/{id}:
+    patch:
+      summary: Update branch expense (tenant manager only)
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Updated
+        '403':
+          description: Forbidden or feature not available
+        '404':
+          description: Expense not found
+    delete:
+      summary: Soft-delete branch expense (tenant manager only)
       security:
         - bearerAuth: []
       parameters:
@@ -350,54 +1224,70 @@ paths:
       responses:
         '200':
           description: Deleted
-  /api/rentals:
-    get:
-      summary: List rentals
-      security:
-        - bearerAuth: []
-      responses:
-        '200':
-          description: OK
-    post:
-      summary: Create rental
-      security:
-        - bearerAuth: []
-      responses:
-        '201':
-          description: Created
-  /api/returns:
-    get:
-      summary: List return records
-      security:
-        - bearerAuth: []
-      responses:
-        '200':
-          description: OK
-    post:
-      summary: Process return
-      security:
-        - bearerAuth: []
-      responses:
-        '200':
-          description: Processed
+        '403':
+          description: Forbidden or feature not available
+        '404':
+          description: Expense not found
   /api/users:
     get:
-      summary: List users (admin only)
+      summary: List users (superuser only)
       security:
         - bearerAuth: []
       responses:
         '200':
           description: OK
     post:
-      summary: Create user (admin only)
+      summary: Create user (superuser only)
       security:
         - bearerAuth: []
       responses:
         '201':
           description: Created
+  /api/users/tenant:
+    get:
+      summary: List users in scoped tenant
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: tenantId
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OK
+    post:
+      summary: Create user and assign tenant membership (tenant manager only)
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username:
+                  type: string
+                password:
+                  type: string
+                tenantRole:
+                  type: string
+                  enum: [admin, kasir]
+                tenantId:
+                  type: string
+      responses:
+        '201':
+          description: Created
+        '403':
+          description: Forbidden
+        '409':
+          description: Username conflict or plan user limit exceeded
   /api/users/{id}:
     patch:
-      summary: Update user profile by admin
+      summary: Update user profile (superuser only)
       security:
         - bearerAuth: []
       parameters:
@@ -410,7 +1300,7 @@ paths:
         '200':
           description: Updated
     delete:
-      summary: Delete user by admin
+      summary: Delete user (superuser only)
       security:
         - bearerAuth: []
       parameters:
@@ -432,7 +1322,7 @@ paths:
           description: Updated
   /api/users/{id}/password:
     patch:
-      summary: Reset user password by admin
+      summary: Reset user password (superuser only)
       security:
         - bearerAuth: []
       parameters:
@@ -445,6 +1335,21 @@ paths:
         '200':
           description: Updated
 components:
+  parameters:
+    TenantHeader:
+      in: header
+      name: x-tenant-id
+      required: false
+      schema:
+        type: string
+      description: Active tenant ID scope
+    BranchHeader:
+      in: header
+      name: x-branch-id
+      required: false
+      schema:
+        type: string
+      description: Active branch ID scope
   securitySchemes:
     bearerAuth:
       type: http

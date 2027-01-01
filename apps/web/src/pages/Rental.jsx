@@ -7,8 +7,12 @@ import ReceiptModal from '../components/ReceiptModal';
 import RentalInitialPaymentModal from '../components/RentalInitialPaymentModal';
 import { openReceiptWhatsApp, printReceipt } from '../lib/receipt';
 import {
+    calculateDiscountAndTotal,
     calculateRentalDurationDays,
+    computeEndDateForDuration,
     formatDateTimeLocalInput,
+    isValidHalfDayDuration,
+    normalizeHalfDayDuration,
     resolveRentalDayPolicy,
     toDate,
 } from '../lib/rentalTime';
@@ -54,7 +58,6 @@ const isEditableTarget = (target) => (
 
 const STOCK_WARNING_MESSAGE = 'Stok item tidak mencukupi.';
 const RENTAL_DRAFT_STORAGE_KEY = 'avia_rental_draft_v1';
-const DAY_MS = 24 * 60 * 60 * 1000;
 const RENTAL_PRIMARY_BUTTON_CLASS = 'w-full rounded-md bg-[#146c43] py-3 text-sm font-bold text-white transition hover:bg-[#0f5132] disabled:cursor-not-allowed disabled:bg-[#aebbb5]';
 const RENTAL_SECONDARY_BUTTON_CLASS = 'w-full rounded-md border border-[#cfd8d3] bg-white px-3 py-3 text-sm font-semibold text-[#10231c] transition hover:border-[#146c43]';
 const RENTAL_FIELD_CLASS = 'w-full rounded-md border border-[#cfd8d3] bg-white p-2.5 text-[#10231c] outline-none transition-colors focus:border-[#146c43]';
@@ -71,7 +74,7 @@ const createRentalDraftStorageKey = (userId, tenantId, branchId) => {
 const getDefaultRentalTimeRange = () => {
     const startAt = new Date();
     startAt.setSeconds(0, 0);
-    const endAt = new Date(startAt.getTime() + DAY_MS);
+    const endAt = computeEndDateForDuration(startAt, 1);
     return {
         startInput: formatDateTimeLocalInput(startAt),
         endInput: formatDateTimeLocalInput(endAt),
@@ -95,7 +98,9 @@ const Rental = ({
     const [inventorySearch, setInventorySearch] = useState('');
     const [isSubmitting, setIsSubmitting] = useState(false);
     const [customer, setCustomer] = useState(INITIAL_CUSTOMER);
-    const [duration, setDuration] = useState(1);
+    const [durationInput, setDurationInput] = useState('1');
+    const [discountType, setDiscountType] = useState('NOMINAL');
+    const [discountValueInput, setDiscountValueInput] = useState('0');
     const [rentalTimeRange, setRentalTimeRange] = useState(() => getDefaultRentalTimeRange());
     const [debouncedCustomerSearch, setDebouncedCustomerSearch] = useState('');
     const [selectedCustomerId, setSelectedCustomerId] = useState(null);
@@ -104,6 +109,7 @@ const Rental = ({
     const [customerErrors, setCustomerErrors] = useState(INITIAL_CUSTOMER_ERRORS);
     const [itemsError, setItemsError] = useState('');
     const [durationError, setDurationError] = useState('');
+    const [discountError, setDiscountError] = useState('');
     const [mobileStepHint, setMobileStepHint] = useState('');
     const [receiptRental, setReceiptRental] = useState(null);
     const [isFinalReviewOpen, setIsFinalReviewOpen] = useState(false);
@@ -112,6 +118,7 @@ const Rental = ({
     const focusTimeoutRef = useRef(null);
     const hasRestoredDraftRef = useRef(false);
     const checkoutInFlightRef = useRef(false);
+    const manualDurationRef = useRef(false);
 
     const getActiveLayout = useCallback(() => {
         if (typeof window === 'undefined') {
@@ -275,22 +282,31 @@ const Rental = ({
         setSelectedCustomerId(null);
         const draftStartAt = toDate(draftPayload.rentalStartAt || draftPayload.date);
         const draftEndAt = toDate(draftPayload.rentalEndAt);
+        const restoredDuration = normalizeHalfDayDuration(draftPayload.duration, 1);
         if (draftStartAt && draftEndAt) {
             setRentalTimeRange({
                 startInput: formatDateTimeLocalInput(draftStartAt),
                 endInput: formatDateTimeLocalInput(draftEndAt),
             });
         } else {
-            const fallbackDuration = Number.isFinite(draftPayload.duration) ? Math.max(1, draftPayload.duration) : 1;
             const fallbackStart = draftStartAt || new Date();
             fallbackStart.setSeconds(0, 0);
-            const fallbackEnd = new Date(fallbackStart.getTime() + (fallbackDuration * DAY_MS));
+            const fallbackEnd = computeEndDateForDuration(fallbackStart, restoredDuration);
             setRentalTimeRange({
                 startInput: formatDateTimeLocalInput(fallbackStart),
                 endInput: formatDateTimeLocalInput(fallbackEnd),
             });
         }
-        setDuration(Number.isFinite(draftPayload.duration) ? Math.max(1, draftPayload.duration) : 1);
+        manualDurationRef.current = Number.isFinite(Number(draftPayload.duration)) && Number(draftPayload.duration) > 0;
+        setDurationInput(String(restoredDuration));
+
+        const rawDiscountType = draftPayload.discountType ?? draftPayload.discount?.type ?? 'NOMINAL';
+        const restoredDiscountType = String(rawDiscountType).trim().toUpperCase() === 'PERCENT' ? 'PERCENT' : 'NOMINAL';
+        const rawDiscountValue = Number(draftPayload.discountValue ?? draftPayload.discount?.value ?? 0);
+        setDiscountType(restoredDiscountType);
+        setDiscountValueInput(Number.isFinite(rawDiscountValue) && rawDiscountValue > 0 ? String(rawDiscountValue) : '0');
+        setDiscountError('');
+
         setPayment({
             status: draftPayload?.payment?.status === 'DP' ? 'DP' : 'LUNAS',
             method: ['QRIS', 'BANK', 'TUNAI'].includes(String(draftPayload?.payment?.method || '').toUpperCase())
@@ -333,7 +349,8 @@ const Rental = ({
                 cart.length > 0
                 || customer.name.trim()
                 || customer.phone.trim()
-                || duration !== 1
+                || durationInput !== '1'
+                || Number(discountValueInput || 0) > 0
                 || payment.status !== 'LUNAS'
                 || String(payment.paidAmount || '').trim()
             );
@@ -358,7 +375,8 @@ const Rental = ({
         clearSavedDraft,
         customer.name,
         customer.phone,
-        duration,
+        discountValueInput,
+        durationInput,
         payment.status,
         payment.paidAmount,
         rentalDraftStorageKey,
@@ -366,9 +384,13 @@ const Rental = ({
     ]);
 
     useEffect(() => {
+        if (manualDurationRef.current) {
+            return;
+        }
+
         const computedDuration = calculateRentalDurationDays(rentalStartAt, rentalEndAt, rentalDayPolicy);
         if (computedDuration > 0) {
-            setDuration(computedDuration);
+            setDurationInput(String(computedDuration));
             if (durationError) {
                 setDurationError('');
             }
@@ -476,10 +498,24 @@ const Rental = ({
         setCart(cart.map((c) => (c.id === id ? { ...c, notes: note } : c)));
     };
 
-    const calculatedDuration = calculateRentalDurationDays(rentalStartAt, rentalEndAt, rentalDayPolicy);
-    const effectiveDuration = calculatedDuration > 0 ? calculatedDuration : 0;
-    const calculateTotal = () => cart.reduce((sum, item) => sum + (item.price * item.qty * effectiveDuration), 0);
-    const totalAmount = calculateTotal();
+    const parsedDurationInput = Number(durationInput);
+    const isDurationInputValid = isValidHalfDayDuration(durationInput);
+    const hasValidRange = Boolean(rentalStartAt && rentalEndAt && rentalEndAt.getTime() > rentalStartAt.getTime());
+    const effectiveDuration = hasValidRange && isDurationInputValid ? parsedDurationInput : 0;
+    const parsedDiscountValue = Number(discountValueInput);
+    const rawDiscountValue = Number.isFinite(parsedDiscountValue) ? parsedDiscountValue : 0;
+    const pricing = useMemo(
+        () => calculateDiscountAndTotal({
+            items: cart,
+            duration: effectiveDuration,
+            discountType,
+            discountValue: rawDiscountValue,
+        }),
+        [cart, discountType, effectiveDuration, rawDiscountValue],
+    );
+    const subtotalAmount = pricing.subtotal;
+    const discountAmount = pricing.discountAmount;
+    const totalAmount = pricing.total;
     const computedPaidAmount = 0;
     const remainingAmount = totalAmount;
     const cartQuantity = cart.reduce((sum, item) => sum + item.qty, 0);
@@ -623,6 +659,38 @@ const Rental = ({
         return true;
     };
 
+    const validateDiscount = ({ focusOnError = false } = {}) => {
+        const trimmedDiscount = String(discountValueInput ?? '').trim();
+        const numericDiscount = trimmedDiscount === '' ? 0 : Number(trimmedDiscount);
+
+        if (!Number.isFinite(numericDiscount) || numericDiscount < 0) {
+            setDiscountError('Nilai diskon tidak boleh negatif.');
+            if (focusOnError) {
+                scheduleFocusField('discountValue');
+            }
+            return false;
+        }
+
+        if (discountType === 'PERCENT' && numericDiscount > 100) {
+            setDiscountError('Diskon persen maksimal 100%.');
+            if (focusOnError) {
+                scheduleFocusField('discountValue');
+            }
+            return false;
+        }
+
+        if (discountType === 'NOMINAL' && Math.round(numericDiscount) > subtotalAmount) {
+            setDiscountError('Diskon nominal tidak boleh melebihi subtotal.');
+            if (focusOnError) {
+                scheduleFocusField('discountValue');
+            }
+            return false;
+        }
+
+        setDiscountError('');
+        return true;
+    };
+
     const validateDurationStep = ({ focusOnError = false } = {}) => {
         if (!rentalStartAt || !rentalEndAt) {
             setDurationError('Tanggal mulai dan selesai wajib diisi.');
@@ -640,16 +708,16 @@ const Rental = ({
             return false;
         }
 
-        if (!Number.isFinite(calculatedDuration) || calculatedDuration < 1) {
-            setDurationError('Durasi sewa minimal 1 hari.');
+        if (!isValidHalfDayDuration(durationInput)) {
+            setDurationError('Durasi sewa minimal 0,5 hari dengan kelipatan 0,5.');
             if (focusOnError) {
-                scheduleFocusField('rentalRange');
+                scheduleFocusField('duration');
             }
             return false;
         }
 
         setDurationError('');
-        return true;
+        return validateDiscount({ focusOnError });
     };
 
     const goToNextMobileStep = () => {
@@ -788,8 +856,15 @@ const Rental = ({
 
         if (!validateCheckoutBeforeSubmit()) {
             setIsFinalReviewOpen(false);
+            setIsInitialPaymentOpen(false);
             return;
         }
+
+        const trimmedDiscount = String(discountValueInput ?? '').trim();
+        const numericDiscount = trimmedDiscount === '' ? 0 : Number(trimmedDiscount);
+        const normalizedDiscountValue = discountType === 'PERCENT'
+            ? numericDiscount
+            : Math.round(numericDiscount);
 
         const payload = {
             customer: {
@@ -802,6 +877,9 @@ const Rental = ({
                 notes: item.notes || '',
             })),
             duration: effectiveDuration,
+            ...(normalizedDiscountValue > 0
+                ? { discountType, discountValue: normalizedDiscountValue }
+                : {}),
             rentalStartAt: rentalStartAt ? rentalStartAt.toISOString() : undefined,
             rentalEndAt: rentalEndAt ? rentalEndAt.toISOString() : undefined,
             initialPayment,
@@ -817,7 +895,11 @@ const Rental = ({
             setCustomerErrors(INITIAL_CUSTOMER_ERRORS);
             setSelectedCustomerId(null);
             setDebouncedCustomerSearch('');
-            setDuration(1);
+            manualDurationRef.current = false;
+            setDurationInput('1');
+            setDiscountType('NOMINAL');
+            setDiscountValueInput('0');
+            setDiscountError('');
             setRentalTimeRange(getDefaultRentalTimeRange());
             setPayment(INITIAL_PAYMENT);
             setInventorySearch('');
@@ -835,6 +917,7 @@ const Rental = ({
         } catch (error) {
             const message = error instanceof Error ? error.message : 'Gagal menyimpan transaksi sewa.';
             alert(message);
+            throw error;
         } finally {
             checkoutInFlightRef.current = false;
             setIsSubmitting(false);
@@ -959,14 +1042,54 @@ const Rental = ({
     };
 
     const handleRentalRangeChange = (startInput, endInput) => {
+        manualDurationRef.current = false;
         setRentalTimeRange({
             startInput,
             endInput,
         });
+        const computed = calculateRentalDurationDays(toDate(startInput), toDate(endInput), rentalDayPolicy);
+        if (computed > 0) {
+            setDurationInput(String(computed));
+        }
         setMobileStepHint('');
 
         if (durationError) {
             setDurationError('');
+        }
+    };
+
+    const handleDurationInputChange = (nextValue) => {
+        manualDurationRef.current = true;
+        setDurationInput(nextValue);
+        setMobileStepHint('');
+
+        if (isValidHalfDayDuration(nextValue)) {
+            const syncedEnd = computeEndDateForDuration(rentalStartAt, Number(nextValue));
+            if (syncedEnd) {
+                setRentalTimeRange((previous) => ({
+                    ...previous,
+                    endInput: formatDateTimeLocalInput(syncedEnd),
+                }));
+            }
+            if (durationError) {
+                setDurationError('');
+            }
+        }
+    };
+
+    const handleDiscountTypeChange = (nextType) => {
+        setDiscountType(nextType === 'PERCENT' ? 'PERCENT' : 'NOMINAL');
+        setMobileStepHint('');
+        if (discountError) {
+            setDiscountError('');
+        }
+    };
+
+    const handleDiscountValueChange = (nextValue) => {
+        setDiscountValueInput(nextValue);
+        setMobileStepHint('');
+        if (discountError) {
+            setDiscountError('');
         }
     };
 
@@ -1158,29 +1281,103 @@ const Rental = ({
 
     const renderRentalDateRange = (layout) => {
         const durationErrorId = `${layout}-duration-error`;
+        const discountErrorId = `${layout}-discount-error`;
 
         return (
-            <div className="mb-4 rounded-md border border-[#d7ded9] bg-white p-3">
-                <label className="block mb-1.5 text-[0.85rem] text-text-muted font-semibold">Rentang Waktu Sewa</label>
-                <RentalDateRangePicker
-                    startAt={rentalTimeRange.startInput}
-                    endAt={rentalTimeRange.endInput}
-                    onChange={handleRentalRangeChange}
-                    className={RENTAL_FIELD_CLASS}
-                    error={Boolean(durationError)}
-                    fieldKey={`${layout}-rentalRange`}
-                    describedBy={durationError ? durationErrorId : undefined}
-                />
-                <p className="mt-2 text-xs text-text-muted">
-                    Sistem: {rentalDayPolicy.mode === 'DAILY_CUTOFF'
-                        ? `Cut-off ${String(rentalDayPolicy.cutoffHour).padStart(2, '0')}:${String(rentalDayPolicy.cutoffMinute).padStart(2, '0')}`
-                        : 'Per 24 jam'}
-                </p>
-                <p className="mt-1 text-sm font-semibold text-text-main">Durasi terhitung: {effectiveDuration} hari</p>
-                {durationError && <p id={durationErrorId} className="mt-1 text-xs text-[#e74c3c]">{durationError}</p>}
+            <div className="mb-4 space-y-3 rounded-md border border-[#d7ded9] bg-white p-3">
+                <div>
+                    <label className="block mb-1.5 text-[0.85rem] text-text-muted font-semibold">Rentang Waktu Sewa</label>
+                    <RentalDateRangePicker
+                        startAt={rentalTimeRange.startInput}
+                        endAt={rentalTimeRange.endInput}
+                        onChange={handleRentalRangeChange}
+                        className={RENTAL_FIELD_CLASS}
+                        error={Boolean(durationError)}
+                        fieldKey={`${layout}-rentalRange`}
+                        describedBy={durationError ? durationErrorId : undefined}
+                    />
+                    <p className="mt-2 text-xs text-text-muted">
+                        Sistem: {rentalDayPolicy.mode === 'DAILY_CUTOFF'
+                            ? `Cut-off ${String(rentalDayPolicy.cutoffHour).padStart(2, '0')}:${String(rentalDayPolicy.cutoffMinute).padStart(2, '0')}`
+                            : 'Per 24 jam'}
+                    </p>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                    <div>
+                        <label htmlFor={`${layout}-rental-duration`} className="block mb-1.5 text-[0.85rem] text-text-muted font-semibold">
+                            Durasi Sewa (Hari)
+                        </label>
+                        <input
+                            id={`${layout}-rental-duration`}
+                            aria-label="Durasi Sewa (Hari)"
+                            type="number"
+                            min="0.5"
+                            step="0.5"
+                            data-rental-field={`${layout}-duration`}
+                            className={`${RENTAL_FIELD_CLASS} ${durationError ? 'border-[#c0392b]' : ''}`}
+                            value={durationInput}
+                            onChange={(event) => handleDurationInputChange(event.target.value)}
+                        />
+                    </div>
+                    <div>
+                        <label htmlFor={`${layout}-discount-type`} className="block mb-1.5 text-[0.85rem] text-text-muted font-semibold">
+                            Jenis Diskon
+                        </label>
+                        <select
+                            id={`${layout}-discount-type`}
+                            aria-label="Jenis Diskon"
+                            data-rental-field={`${layout}-discountType`}
+                            className={`${RENTAL_FIELD_CLASS} cursor-pointer`}
+                            value={discountType}
+                            onChange={(event) => handleDiscountTypeChange(event.target.value)}
+                        >
+                            <option value="NOMINAL">Nominal (Rp)</option>
+                            <option value="PERCENT">Persen (%)</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label htmlFor={`${layout}-discount-value`} className="block mb-1.5 text-[0.85rem] text-text-muted font-semibold">
+                            Nilai Diskon
+                        </label>
+                        <input
+                            id={`${layout}-discount-value`}
+                            aria-label="Nilai Diskon"
+                            type="number"
+                            min="0"
+                            step={discountType === 'PERCENT' ? '0.5' : '1'}
+                            max={discountType === 'PERCENT' ? '100' : undefined}
+                            data-rental-field={`${layout}-discountValue`}
+                            className={`${RENTAL_FIELD_CLASS} ${discountError ? 'border-[#c0392b]' : ''}`}
+                            aria-invalid={Boolean(discountError)}
+                            aria-describedby={discountError ? discountErrorId : undefined}
+                            value={discountValueInput}
+                            onChange={(event) => handleDiscountValueChange(event.target.value)}
+                        />
+                    </div>
+                </div>
+
+                <p className="text-sm font-semibold text-text-main">Durasi terhitung: {effectiveDuration} hari</p>
+                {durationError && <p id={durationErrorId} className="text-xs text-[#e74c3c]">{durationError}</p>}
+                {discountError && <p id={discountErrorId} className="text-xs text-[#e74c3c]">{discountError}</p>}
             </div>
         );
     };
+
+    const renderOrderPricingRows = (compact = false) => (
+        <div className={compact ? 'mb-2 space-y-1 text-xs' : 'space-y-1 text-sm'}>
+            <div className="flex items-center justify-between gap-3 text-text-muted">
+                <span>Subtotal</span>
+                <span className="font-semibold text-text-main">{formatCurrency(subtotalAmount)}</span>
+            </div>
+            {discountAmount > 0 && (
+                <div className="flex items-center justify-between gap-3 text-[#c0392b]">
+                    <span>Diskon{discountType === 'PERCENT' && rawDiscountValue > 0 ? ` (${rawDiscountValue}%)` : ''}</span>
+                    <span className="font-semibold">(-{formatCurrency(discountAmount)})</span>
+                </div>
+            )}
+        </div>
+    );
 
     return (
         <div className="pt-0 pb-4 sm:pb-5 lg:flex lg:h-full lg:min-h-0 lg:flex-col lg:pb-0">
@@ -1343,12 +1540,13 @@ const Rental = ({
                                     </div>
 
                                     <div className="rounded-md border border-[#146c43] bg-white p-4 sm:p-5">
+                                        {renderOrderPricingRows(true)}
                                         <div className="mb-1 flex items-center justify-between gap-3">
                                             <span className="text-text-muted text-[0.9rem]">Total Bayar</span>
                                             <span className="text-text-muted text-[0.7rem] uppercase tracking-tighter">({effectiveDuration} Hari)</span>
                                         </div>
-                                        <h3 className="text-[1.5rem] font-bold text-[#146c43] sm:text-[1.8rem]">Rp {totalAmount.toLocaleString()}</h3>
-                                        <p className="mt-1 text-xs text-text-muted">Terbayar: Rp {computedPaidAmount.toLocaleString()} • Sisa: Rp {remainingAmount.toLocaleString()}</p>
+                                        <h3 className="text-[1.5rem] font-bold text-[#146c43] sm:text-[1.8rem]">{formatCurrency(totalAmount)}</h3>
+                                        <p className="mt-1 text-xs text-text-muted">Terbayar: {formatCurrency(computedPaidAmount)} • Sisa: {formatCurrency(remainingAmount)}</p>
                                         <div className="mt-4 grid grid-cols-2 gap-3">
                                             <button
                                                 type="button"
@@ -1389,12 +1587,13 @@ const Rental = ({
                             </div>
 
                             <div className="mt-4 rounded-md border border-[#146c43] bg-white p-4 sm:p-5">
+                                {renderOrderPricingRows(true)}
                                 <div className="mb-1 flex items-center justify-between gap-3">
                                     <span className="text-text-muted text-[0.9rem]">Total Bayar</span>
                                     <span className="text-text-muted text-[0.7rem] uppercase tracking-tighter">({effectiveDuration} Hari)</span>
                                 </div>
-                                <h3 className="text-[1.5rem] font-bold text-[#146c43] sm:text-[1.8rem]">Rp {totalAmount.toLocaleString()}</h3>
-                                <p className="mt-1 text-xs text-text-muted">Terbayar: Rp {computedPaidAmount.toLocaleString()} • Sisa: Rp {remainingAmount.toLocaleString()}</p>
+                                <h3 className="text-[1.5rem] font-bold text-[#146c43] sm:text-[1.8rem]">{formatCurrency(totalAmount)}</h3>
+                                <p className="mt-1 text-xs text-text-muted">Terbayar: {formatCurrency(computedPaidAmount)} • Sisa: {formatCurrency(remainingAmount)}</p>
                                 <button
                                     type="button"
                                     disabled={isSubmitting}
@@ -1479,7 +1678,8 @@ const Rental = ({
                                     <span className="font-semibold text-text-main">{formatCurrency(remainingAmount)}</span>
                                 </div>
                                 <div className="mt-3 border-t border-[#d7ded9] pt-3">
-                                    <div className="flex items-center justify-between">
+                                    {renderOrderPricingRows(false)}
+                                    <div className="mt-1 flex items-center justify-between">
                                         <span className="text-sm text-text-muted">Total Sewa</span>
                                         <span className="text-lg font-bold text-[#146c43]">{formatCurrency(totalAmount)}</span>
                                     </div>
