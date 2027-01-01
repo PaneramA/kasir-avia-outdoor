@@ -175,6 +175,65 @@ function MobileReturnAgenda({
   );
 }
 
+function MobileReturnAgenda({
+  events,
+  selectedDate,
+  dateInputRef,
+  onOpenDatePicker,
+  onShiftDate,
+  onToday,
+  onEventClick,
+  isLoading,
+}) {
+  const selectedDateValue = dateKeyToDate(selectedDate);
+  const selectedDateLabel = selectedDateValue
+    ? formatJakartaDateLabel(selectedDateValue)
+    : 'Pilih tanggal';
+
+  return (
+    <div data-testid="return-mobile-agenda" className="return-calendar-mobile">
+      <div className="return-mobile-date-toolbar">
+        <button type="button" aria-label="Tanggal sebelumnya" title="Tanggal sebelumnya" className="return-mobile-icon-button" onClick={() => onShiftDate(-1)}>
+          <i className="fas fa-chevron-left" aria-hidden="true"></i>
+        </button>
+        <button type="button" aria-label="Pilih tanggal pengembalian" title="Pilih tanggal pengembalian" className="return-mobile-date-button" onClick={onOpenDatePicker}>
+          <i className="fas fa-calendar-days" aria-hidden="true"></i>
+          <span>{selectedDateLabel}</span>
+        </button>
+        <button type="button" aria-label="Tanggal berikutnya" title="Tanggal berikutnya" className="return-mobile-icon-button" onClick={() => onShiftDate(1)}>
+          <i className="fas fa-chevron-right" aria-hidden="true"></i>
+        </button>
+        <button type="button" aria-label="Hari ini" className="return-mobile-today-button" onClick={onToday}>Hari ini</button>
+        <input ref={dateInputRef} type="text" tabIndex={-1} aria-hidden="true" className="return-mobile-date-input" />
+      </div>
+
+      {isLoading && <div aria-label="Memuat kalender" className="return-mobile-loading">Memuat jadwal...</div>}
+
+      <div className="return-mobile-event-list">
+        {events.length > 0 ? events.map((event) => {
+          const { customerName, paymentStatus, dueDate } = event.extendedProps;
+          const dueLabel = dueDate ? formatJakartaDateLabel(dueDate, true) : '-';
+          return (
+            <button
+              key={event.id}
+              type="button"
+              data-testid={'return-mobile-rental-' + event.id}
+              className={'return-mobile-event return-mobile-event--' + getPaymentTone(paymentStatus)}
+              onClick={() => onEventClick?.(event.extendedProps.rental || null)}
+            >
+              <span className="return-mobile-event-name">{customerName}</span>
+              <span className="return-mobile-event-meta">{dueLabel}</span>
+              <span className="return-mobile-event-status">{getPaymentLabel(paymentStatus)}</span>
+            </button>
+          );
+        }) : (
+          <div className="return-mobile-empty">Tidak ada pengembalian pada tanggal ini.</div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export default function ReturnCalendar({
   rentals = [],
   view = 'dayGridMonth',
