@@ -31,5 +31,7 @@ describe('release-critical files', () => {
     expect(workflow).not.toContain('StrictHostKeyChecking=no');
     expect(workflow).not.toContain('VPS_SSH_PASSPHRASE');
     expect(workflow).not.toContain('git pull --ff-only origin main');
+    expect(workflow).not.toContain('printf \'%s\\n\' "$host_key" | ssh-keygen -lf -');
+    expect(workflow).toContain('printf \'%s %s\\n\' "$key_type" "$key_data" | ssh-keygen -lf - -E sha256');
   });
 });

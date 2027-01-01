@@ -135,8 +135,19 @@ jobs:
 
           ssh-keyscan -T 10 -p "$VPS_PORT" "$VPS_HOST" > "$SCANNED_HOST_KEYS" 2>/dev/null
           test -s "$SCANNED_HOST_KEYS"
-          while IFS= read -r host_key; do
-            fingerprint="$(printf '%s\n' "$host_key" | ssh-keygen -lf - -E sha256 | awk '{print $2}')"
+          while IFS= read -r host_key || [ -n "$host_key" ]; do
+            host_key="${host_key%$'\r'}"
+            scan_host=""
+            key_type=""
+            key_data=""
+            read -r scan_host key_type key_data _scan_rest <<< "$host_key" || true
+            case "$scan_host" in
+              ''|'#'*|@*) continue ;;
+            esac
+            if [ -z "$key_type" ] || [ -z "$key_data" ]; then
+              continue
+            fi
+            fingerprint="$(printf '%s %s\n' "$key_type" "$key_data" | ssh-keygen -lf - -E sha256 2>/dev/null | awk '{print $2}' || true)"
             if [ "$fingerprint" = "$VPS_SSH_HOST_FINGERPRINT" ]; then
               printf '%s\n' "$host_key" >> "$KNOWN_HOSTS"
             fi
