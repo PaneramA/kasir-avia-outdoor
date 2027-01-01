@@ -4,6 +4,15 @@ function assertPositiveInteger(name, value) {
   }
 }
 
+/**
+ * Create a bounded, process-local in-memory verification store with TTL expiry.
+ *
+ * Operational notes:
+ * - State lives in a single Node.js process Map; multi-instance deployments require
+ *   sticky routing or an external shared store (e.g., Redis/PostgreSQL).
+ * - Capacity is capped at `maxEntries` by evicting the oldest pending entry when full.
+ * - `consume(key)` enforces single-use verification; `has(key)` checks validity non-destructively.
+ */
 export function createExpiringVerificationStore({ ttlMs, maxEntries, now = Date.now }) {
   assertPositiveInteger('ttlMs', ttlMs);
   assertPositiveInteger('maxEntries', maxEntries);
@@ -45,6 +54,11 @@ export function createExpiringVerificationStore({ ttlMs, maxEntries, now = Date.
     });
   }
 
+  function has(key) {
+    removeExpired(now());
+    return entries.has(key);
+  }
+
   function consume(key) {
     const nowMs = now();
     removeExpired(nowMs);
@@ -60,5 +74,5 @@ export function createExpiringVerificationStore({ ttlMs, maxEntries, now = Date.
     return entries.size;
   }
 
-  return { mark, consume, size };
+  return { mark, consume, has, size };
 }

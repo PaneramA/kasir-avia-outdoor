@@ -37,7 +37,7 @@ const initialRentalPaymentSchema = z.object({
     });
   }
 
-  if (value.status !== 'BELUM_BAYAR' && value.amount <= 0) {
+  if (value.status === 'DP' && value.amount <= 0) {
     context.addIssue({
       code: z.ZodIssueCode.custom,
       path: ['amount'],
@@ -265,26 +265,50 @@ export const upsertBranchAccessSchema = z.object({
   role: z.enum(['admin', 'kasir']).default('kasir'),
 });
 
+const rentalDurationSchema = z.coerce
+  .number()
+  .finite()
+  .min(0.5)
+  .refine((v) => Math.abs((v * 2) - Math.round(v * 2)) < 1e-9, {
+    message: 'Durasi sewa harus kelipatan 0.5 hari.',
+  });
+
+const rentalPricingFields = {
+  duration: rentalDurationSchema.optional(),
+  discountType: z.enum(['NOMINAL', 'PERCENT']).optional().default('NOMINAL'),
+  discountValue: z.coerce.number().finite().min(0).optional().default(0),
+};
+
+function validateDiscountFields(value, context) {
+  if (value.discountType === 'PERCENT' && value.discountValue > 100) {
+    context.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['discountValue'],
+      message: 'Persentase diskon maksimal 100%.',
+    });
+  }
+}
+
 export const createRentalSchema = z.object({
   customer: customerSchema,
   identityCardHeld: z.boolean().optional().default(true),
   items: z.array(rentalItemSchema).min(1),
-  duration: z.coerce.number().int().min(1).optional(),
+  ...rentalPricingFields,
   rentalStartAt: z.string().datetime().optional(),
   rentalEndAt: z.string().datetime().optional(),
   id: z.string().trim().min(1).optional(),
   initialPayment: initialRentalPaymentSchema.optional(),
-});
+}).superRefine(validateDiscountFields);
 
 export const updateRentalSchema = z.object({
   editReason: z.string().trim().min(3).max(300),
   customer: customerSchema,
   identityCardHeld: z.boolean().optional().default(true),
   items: z.array(rentalItemSchema).min(1),
-  duration: z.coerce.number().int().min(1).optional(),
+  ...rentalPricingFields,
   rentalStartAt: z.string().datetime().optional(),
   rentalEndAt: z.string().datetime().optional(),
-});
+}).superRefine(validateDiscountFields);
 
 export const createRentalPaymentSchema = z.object({
   amount: z.coerce.number().int().positive(),
@@ -299,7 +323,9 @@ export const updateCustomerSchema = customerSchema;
 export const processReturnSchema = z.object({
   rentalId: z.string().trim().min(1),
   applyLateFee: z.boolean().optional().default(false),
+  lateFeeMode: z.enum(['NOMINAL', 'PERCENT']).optional().default('NOMINAL'),
   lateFeeAmount: z.coerce.number().int().min(0).optional(),
+  lateFeePercent: z.coerce.number().finite().min(0).max(10000).optional(),
   additionalFee: z.coerce.number().int().min(0).optional(),
   returnNotes: z.string().trim().max(500).optional().default(''),
 }).superRefine((value, ctx) => {
@@ -310,6 +336,13 @@ export const processReturnSchema = z.object({
       code: z.ZodIssueCode.custom,
       path: ['lateFeeAmount'],
       message: 'lateFeeAmount dan additionalFee harus sama jika keduanya dikirim.',
+    });
+  }
+  if (value.applyLateFee && value.lateFeeMode === 'PERCENT' && value.lateFeePercent === undefined) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['lateFeePercent'],
+      message: 'Persentase denda wajib diisi saat metode persen dipilih.',
     });
   }
 }).transform(({ additionalFee, ...value }) => ({

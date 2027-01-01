@@ -82,4 +82,24 @@ describe('RentalPaymentModal', () => {
     rerender(<RentalPaymentModal isOpen rental={null} onClose={vi.fn()} onSubmit={vi.fn()} />);
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
+
+  it('refreshes the suggested payment amount when remainingAmount changes on the same rental', () => {
+    const { rerender } = render(
+      <RentalPaymentModal isOpen rental={unpaidRental} onClose={vi.fn()} onSubmit={vi.fn()} />,
+    );
+    expect(screen.getByLabelText('Nominal pembayaran')).toHaveValue('100000');
+
+    rerender(
+      <RentalPaymentModal
+        isOpen
+        rental={{
+          ...unpaidRental,
+          payment: { ...unpaidRental.payment, remainingAmount: 65000, totalDue: 65000 },
+        }}
+        onClose={vi.fn()}
+        onSubmit={vi.fn()}
+      />,
+    );
+    expect(screen.getByLabelText('Nominal pembayaran')).toHaveValue('65000');
+  });
 });

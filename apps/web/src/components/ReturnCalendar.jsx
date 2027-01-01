@@ -6,8 +6,9 @@ import idLocale from '@fullcalendar/core/locales/id';
 import dayGridPlugin from '@fullcalendar/daygrid';
 import timeGridPlugin from '@fullcalendar/timegrid';
 import listPlugin from '@fullcalendar/list';
+import luxonPlugin from '@fullcalendar/luxon3';
 import { formatJakartaDateLabel, getCurrentJakartaDateKey, toJakartaDateKey } from '../lib/financial';
-import { toReturnCalendarEvents } from '../lib/returnCalendar';
+import { getHalfDayEndSegmentCols, toReturnCalendarEvents } from '../lib/returnCalendar';
 import './ReturnCalendar.css';
 
 const VIEW_OPTIONS = [
@@ -36,7 +37,7 @@ function shiftDateKey(dateKey, amount) {
 function getPaymentTone(paymentStatus) {
   const status = String(paymentStatus || '').toUpperCase();
   if (status === 'LUNAS') return 'paid';
-  if (status === 'DP') return 'partial';
+  if (status === 'DP' || status === 'SEBAGIAN') return 'partial';
   return 'unpaid';
 }
 
@@ -44,19 +45,54 @@ function getPaymentLabel(paymentStatus) {
   const status = String(paymentStatus || '').toUpperCase();
   if (status === 'LUNAS') return 'Lunas';
   if (status === 'DP') return 'DP';
+  if (status === 'SEBAGIAN') return 'Sebagian';
   return 'Belum bayar';
+}
+
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+
+function formatShortDateRange(startDateKey, dueDateKey) {
+  if (!startDateKey || !dueDateKey) {
+    return '';
+  }
+
+  const startParts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(startDateKey);
+  const endParts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dueDateKey);
+  if (!startParts || !endParts) {
+    return '';
+  }
+
+  const startDay = Number(startParts[3]);
+  const startMonth = SHORT_MONTHS[Number(startParts[2]) - 1] || startParts[2];
+  const endDay = Number(endParts[3]);
+  const endMonth = SHORT_MONTHS[Number(endParts[2]) - 1] || endParts[2];
+
+  if (startDateKey === dueDateKey) {
+    return `${startDay} ${startMonth}`;
+  }
+
+  if (startParts[1] === endParts[1] && startParts[2] === endParts[2]) {
+    return `${startDay}–${endDay} ${endMonth}`;
+  }
+
+  return `${startDay} ${startMonth}–${endDay} ${endMonth}`;
 }
 
 function renderEventContent(eventInfo, onEventClick) {
   const { event } = eventInfo;
-  const { customerName, paymentStatus } = event.extendedProps;
+  const { customerName, paymentStatus, startDateKey, dueDateKey, hasHalfDayEnd, duration } = event.extendedProps;
+  const rangeText = formatShortDateRange(startDateKey, dueDateKey);
+  const durationNote = hasHalfDayEnd && duration > 0 ? ` • ${duration} hari` : '';
+  const label = rangeText
+    ? `${customerName} (${rangeText}${durationNote}) - ${paymentStatus}`
+    : `${customerName} - ${paymentStatus}`;
 
   return (
     <div
       data-testid={'return-rental-heading-' + event.id}
       className="return-calendar-event"
-      title={customerName + ' - ' + paymentStatus}
-      aria-label={customerName + ' - ' + paymentStatus}
+      title={label}
+      aria-label={label}
       role="button"
       tabIndex={0}
       onClick={() => onEventClick?.(event.extendedProps.rental || null)}
@@ -67,7 +103,10 @@ function renderEventContent(eventInfo, onEventClick) {
         }
       }}
     >
-      <div className="truncate font-semibold">{customerName}</div>
+      <span className="truncate font-semibold">{customerName}</span>
+      {rangeText && startDateKey !== dueDateKey && (
+        <span className="shrink-0 text-[0.68rem] font-normal opacity-90">{rangeText}</span>
+      )}
     </div>
   );
 }
@@ -108,8 +147,13 @@ function MobileReturnAgenda({
 
       <div className="return-mobile-event-list">
         {events.length > 0 ? events.map((event) => {
-          const { customerName, paymentStatus, dueDate } = event.extendedProps;
+          const { customerName, paymentStatus, dueDate, startDateKey, dueDateKey, hasHalfDayEnd, duration } = event.extendedProps;
+          const rangeText = formatShortDateRange(startDateKey, dueDateKey);
           const dueLabel = dueDate ? formatJakartaDateLabel(dueDate, true) : '-';
+          const durationNote = hasHalfDayEnd && duration > 0 ? ` (${duration} hari)` : '';
+          const metaText = rangeText && (startDateKey !== dueDateKey || hasHalfDayEnd)
+            ? `${rangeText}${durationNote} • Kembali: ${dueLabel}`
+            : dueLabel;
           return (
             <button
               key={event.id}
@@ -119,7 +163,7 @@ function MobileReturnAgenda({
               onClick={() => onEventClick?.(event.extendedProps.rental || null)}
             >
               <span className="return-mobile-event-name">{customerName}</span>
-              <span className="return-mobile-event-meta">{dueLabel}</span>
+              <span className="return-mobile-event-meta">{metaText}</span>
               <span className="return-mobile-event-status">{getPaymentLabel(paymentStatus)}</span>
             </button>
           );
@@ -147,7 +191,13 @@ export default function ReturnCalendar({
   const mobileInitialDateRef = useRef(mobileSelectedDate);
   const events = useMemo(() => toReturnCalendarEvents(rentals), [rentals]);
   const mobileEvents = useMemo(
-    () => events.filter((event) => toJakartaDateKey(event.start) === mobileSelectedDate),
+    () => events.filter((event) => {
+      const { startDateKey, dueDateKey } = event.extendedProps || {};
+      if (startDateKey && dueDateKey) {
+        return mobileSelectedDate >= startDateKey && mobileSelectedDate <= dueDateKey;
+      }
+      return toJakartaDateKey(event.start) === mobileSelectedDate;
+    }),
     [events, mobileSelectedDate],
   );
 
@@ -204,6 +254,21 @@ export default function ReturnCalendar({
     onEventClick?.(info.event.extendedProps.rental || null);
   };
 
+  const handleEventClassNames = (info) => {
+    const { hasHalfDayEnd, startDateKey, dueDateKey } = info.event.extendedProps || {};
+    if (!hasHalfDayEnd || !info.isEnd) {
+      return [];
+    }
+
+    const cols = getHalfDayEndSegmentCols({
+      startDateKey,
+      dueDateKey,
+      viewType: info.view?.type,
+      firstDay: 1,
+    });
+    return ['return-event--half-end', `return-event--half-cols-${cols}`];
+  };
+
   return (
     <section data-testid="return-calendar-shell" className="return-calendar-shell min-h-0 flex-1 border border-border bg-card-bg">
       {error && (
@@ -240,7 +305,7 @@ export default function ReturnCalendar({
             )}
             <FullCalendar
               ref={calendarRef}
-              plugins={[dayGridPlugin, timeGridPlugin, listPlugin]}
+              plugins={[dayGridPlugin, timeGridPlugin, listPlugin, luxonPlugin]}
               initialView={view}
               timeZone="Asia/Jakarta"
               locale="id"
@@ -250,6 +315,7 @@ export default function ReturnCalendar({
               headerToolbar={{ left: 'prev,next today', center: 'title', right: '' }}
               buttonText={{ today: 'Hari ini' }}
               events={events}
+              eventClassNames={handleEventClassNames}
               eventContent={(eventInfo) => renderEventContent(eventInfo, onEventClick)}
               eventClick={handleEventClick}
               datesSet={handleDatesSet}

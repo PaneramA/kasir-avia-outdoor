@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   filterReturnRentals,
+  getHalfDayEndSegmentCols,
   getReturnDueStatus,
+  hasHalfDayRemainder,
   toReturnCalendarEvent,
   toReturnCalendarEvents,
 } from './returnCalendar';
@@ -60,5 +62,90 @@ describe('return calendar adapter', () => {
     expect(filterReturnRentals(rentals, { status: 'unpaid', now })).toHaveLength(1);
     expect(filterReturnRentals(rentals, { status: 'upcoming', now })).toHaveLength(1);
     expect(toReturnCalendarEvents(rentals, { now })).toHaveLength(2);
+  });
+
+  it('classifies SEBAGIAN and DP payments as partial tone and filters them under unpaid', () => {
+    const partialRental = rental({
+      id: 'rental-partial',
+      payment: { status: 'SEBAGIAN', paidAmount: 50_000, totalDue: 200_000, remainingAmount: 150_000 },
+    });
+    const dpRental = rental({
+      id: 'rental-dp',
+      payment: { status: 'DP', paidAmount: 50_000, totalDue: 200_000, remainingAmount: 150_000 },
+    });
+    const settledPartial = rental({
+      id: 'rental-settled',
+      payment: { status: 'SEBAGIAN', paidAmount: 200_000, totalDue: 200_000, remainingAmount: 0 },
+    });
+
+    const partialEvent = toReturnCalendarEvent(partialRental, now);
+    const dpEvent = toReturnCalendarEvent(dpRental, now);
+    const settledEvent = toReturnCalendarEvent(settledPartial, now);
+
+    expect(partialEvent?.classNames).toContain('return-event--payment-partial');
+    expect(dpEvent?.classNames).toContain('return-event--payment-partial');
+    expect(settledEvent?.classNames).toContain('return-event--payment-paid');
+    expect(filterReturnRentals([partialRental, settledPartial], { status: 'unpaid', now })).toHaveLength(1);
+  });
+
+  it('builds spanning all-day start and exclusive end keys when rental start date is present', () => {
+    const spanningRental = rental({
+      id: 'rental-span',
+      date: '2027-01-01T03:00:00.000Z',
+      plannedReturnDate: '2027-01-03T01:00:00.000Z',
+      payment: { status: 'LUNAS', paidAmount: 200_000, totalDue: 200_000, remainingAmount: 0 },
+    });
+
+    const event = toReturnCalendarEvent(spanningRental, new Date('2027-01-01T04:00:00.000Z'));
+    expect(event).toMatchObject({
+      id: 'rental-span',
+      start: '2027-01-01',
+      end: '2027-01-04',
+      allDay: true,
+      extendedProps: {
+        startDateKey: '2027-01-01',
+        dueDateKey: '2027-01-03',
+      },
+    });
+    expect(event?.classNames).toContain('return-event--payment-paid');
+  });
+
+  it('flags half-day durations (0.5 / 1.5 / 2.5) and computes Monday-first end segment columns', () => {
+    expect(hasHalfDayRemainder(0.5)).toBe(true);
+    expect(hasHalfDayRemainder(1.5)).toBe(true);
+    expect(hasHalfDayRemainder(2)).toBe(false);
+
+    const halfEvent = toReturnCalendarEvent(rental({
+      id: 'rental-half',
+      date: '2027-01-01T07:00:00.000Z',
+      plannedReturnDate: '2027-01-03T01:00:00.000Z',
+      duration: 1.5,
+      payment: { status: 'LUNAS', paidAmount: 200_000, totalDue: 200_000, remainingAmount: 0 },
+    }), new Date('2027-01-01T08:00:00.000Z'));
+
+    expect(halfEvent?.extendedProps).toMatchObject({
+      duration: 1.5,
+      hasHalfDayEnd: true,
+      startDateKey: '2027-01-01',
+      dueDateKey: '2027-01-03',
+    });
+
+    // Fri 1 Jan -> Sun 3 Jan (same Monday-first week): 3 columns
+    expect(getHalfDayEndSegmentCols({
+      startDateKey: '2027-01-01',
+      dueDateKey: '2027-01-03',
+    })).toBe(3);
+
+    // Sat 2 Jan -> Tue 5 Jan (wraps into next Monday-first week): end week slice Mon 4 -> Tue 5 = 2 columns
+    expect(getHalfDayEndSegmentCols({
+      startDateKey: '2027-01-02',
+      dueDateKey: '2027-01-05',
+    })).toBe(2);
+
+    // Same-day 0.5 rental: 1 column
+    expect(getHalfDayEndSegmentCols({
+      startDateKey: '2027-01-01',
+      dueDateKey: '2027-01-01',
+    })).toBe(1);
   });
 });

@@ -8,6 +8,7 @@ import { SWRConfig } from 'swr'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import FinancialRecap from './FinancialRecap.jsx'
 import * as api from '../lib/api'
+import { escapeCsvCell } from '../lib/financial'
 
 const xlsxMock = vi.hoisted(() => ({
   aoaToSheet: vi.fn(() => ({})),
@@ -207,5 +208,55 @@ describe('FinancialRecap', () => {
     await userEvent.click(screen.getByRole('button', { name: /^Transaksi$/i }))
     expect(await screen.findByText('Tanggal Pembayaran')).toBeInTheDocument()
     expect(screen.getByText('Rp 40.000')).toBeInTheDocument()
+  })
+
+  it('neutralizes CSV formula injection payloads during CSV export', async () => {
+    expect(escapeCsvCell('=CMD|\' /C calc\'!A0')).toBe("'=CMD|' /C calc'!A0")
+    expect(escapeCsvCell('+1')).toBe("'+1")
+    expect(escapeCsvCell('-2')).toBe("'-2")
+    expect(escapeCsvCell('@SUM(A1,B1)')).toBe('"\'@SUM(A1,B1)"')
+
+    let capturedBlob = null
+    const originalCreateObjectURL = URL.createObjectURL
+    const originalRevokeObjectURL = URL.revokeObjectURL
+    URL.createObjectURL = vi.fn((blob) => {
+      capturedBlob = blob
+      return 'blob:csv-test'
+    })
+    URL.revokeObjectURL = vi.fn()
+    const anchorClickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+
+    try {
+      api.fetchFinancialRecapPage.mockResolvedValue({
+        summary,
+        items: [
+          {
+            id: '=CMD|\'/C calc\'!A0',
+            date: '2026-07-30T04:00:00.000Z',
+            customer: { name: '+1, =HYPERLINK("https://evil.test")' },
+            payment: { method: '@SUM', status: '-2', paidAmount: 50000, remainingAmount: 0, totalDue: 50000 },
+            total: 50000,
+          },
+        ],
+        nextCursor: null,
+      })
+
+      const user = userEvent.setup()
+      renderFinance()
+
+      await user.click(await screen.findByRole('button', { name: /^CSV$/i }))
+
+      await waitFor(() => expect(URL.createObjectURL).toHaveBeenCalledOnce())
+      const csvText = await capturedBlob.text()
+      const dataLine = csvText.split('\n')[1]
+      expect(dataLine).toContain("'=CMD|'/C calc'!A0")
+      expect(dataLine).toContain('"\'+1, =HYPERLINK(""https://evil.test"")"')
+      expect(dataLine).toContain("'@SUM")
+      expect(dataLine).toContain("'-2")
+    } finally {
+      anchorClickSpy.mockRestore()
+      URL.createObjectURL = originalCreateObjectURL
+      URL.revokeObjectURL = originalRevokeObjectURL
+    }
   })
 })

@@ -58,7 +58,11 @@ const Branches = ({ userId = '', tenantId = '', branchId = '' }) => {
 
     try {
       setIsSubmittingBranch(true)
-      const created = await createBranch(branchForm)
+      const normalizedTenantId = String(tenantId || '').trim()
+      const created = await createBranch({
+        ...branchForm,
+        ...(normalizedTenantId ? { tenantId: normalizedTenantId } : {}),
+      })
       await branchQuery.mutate((current = []) => [...current, created], { revalidate: false })
       setMessage('Cabang baru berhasil ditambahkan.')
       setBranchForm(initialBranchForm)

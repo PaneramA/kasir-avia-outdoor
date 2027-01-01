@@ -78,14 +78,41 @@ function normalizeRentalCharge(charge) {
   };
 }
 
+function normalizeRentalDiscount(discount) {
+  if (!discount || typeof discount !== 'object') {
+    return { type: 'NOMINAL', value: 0, amount: 0 };
+  }
+
+  const normalizedType = String(discount.type || 'NOMINAL').trim().toUpperCase() === 'PERCENT'
+    ? 'PERCENT'
+    : 'NOMINAL';
+  const rawValue = Number(discount.value);
+  const value = Number.isFinite(rawValue) && rawValue >= 0 ? rawValue : 0;
+
+  return {
+    ...discount,
+    type: normalizedType,
+    value,
+    amount: normalizeMoney(discount.amount),
+  };
+}
+
 function normalizeRentalRecord(record) {
   if (!record || typeof record !== 'object') {
     return record;
   }
 
+  const discount = normalizeRentalDiscount(record.discount);
+  const rawSubtotal = record.subtotal;
+  const subtotal = rawSubtotal !== undefined && rawSubtotal !== null && Number.isFinite(Number(rawSubtotal))
+    ? normalizeMoney(rawSubtotal)
+    : normalizeMoney(Number(record.total || 0) + Number(discount?.amount || 0));
+
   const normalized = {
     ...record,
     status: normalizeRentalStatus(record.status),
+    subtotal,
+    discount,
   };
 
   if (record.payment && typeof record.payment === 'object') {
@@ -156,6 +183,15 @@ function setTenantContext(context = {}) {
   }));
 }
 
+function shouldClearSessionOnHttpError(response, payload, config, requestToken) {
+  return (
+    response.status === 401
+    && config.auth
+    && requestToken === accessToken
+    && String(payload?.message || '').trim() !== 'Invalid password'
+  );
+}
+
 async function request(path, options = {}, config = { auth: false }) {
   const requestToken = config.auth ? accessToken : '';
   const headers = {
@@ -207,7 +243,7 @@ async function request(path, options = {}, config = { auth: false }) {
   }
 
   if (!response.ok) {
-    if (response.status === 401 && config.auth && requestToken === accessToken) {
+    if (shouldClearSessionOnHttpError(response, payload, config, requestToken)) {
       setSession('', null);
       emitAuthExpired(requestToken);
     }
@@ -260,7 +296,7 @@ async function requestMultipart(path, formData, config = { auth: true }) {
   }
 
   if (!response.ok) {
-    if (response.status === 401 && config.auth && requestToken === accessToken) {
+    if (shouldClearSessionOnHttpError(response, payload, config, requestToken)) {
       setSession('', null);
       emitAuthExpired(requestToken);
     }

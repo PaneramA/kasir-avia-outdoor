@@ -829,7 +829,12 @@ describe('critical API workflow integration', () => {
         `/api/categories/${encodeURIComponent(globalAdminCategoryName)}`,
         { token: globalAdminToken, tenantId, branchId },
       );
-      expect(globalAdminCategoryDelete.status).toBe(200);
+      expect(globalAdminCategoryDelete.status).toBe(403);
+      expect((await callApi(
+        'DELETE',
+        `/api/categories/${encodeURIComponent(globalAdminCategoryName)}`,
+        { token: ownerToken, tenantId, branchId },
+      )).status).toBe(200);
 
       const legacySuperuserCategoryName = `Legacy Superuser Category ${suffix}`;
       expect((await callApi('POST', '/api/categories', {
@@ -959,8 +964,8 @@ describe('critical API workflow integration', () => {
           tenantRole: 'kasir',
         },
       });
-      expect(globalAdminTeamUpdate.status).toBe(201);
-      policyUserIds.push(globalAdminTeamUpdate.body.data.id);
+      expect(globalAdminTeamUpdate.status).toBe(403);
+      // no user created when forbidden
 
       await prisma.item.update({
         where: { id: itemId },
@@ -1785,27 +1790,85 @@ describe('critical API workflow integration', () => {
       expect((await prisma.rental.findUnique({ where: { id: deleteReturnRaceId } })).deletedAt).toBeNull();
       expect((await prisma.item.findUnique({ where: { id: secondItemId } })).stock).toBe(1);
 
-      const returnFirstBarrier = installRentalRaceBarrier(deleteReturnRaceId);
+      const originalReturnFirstTransaction = prisma.$transaction.bind(prisma);
+      let releaseDeleteStart;
+      const deleteCanStart = new Promise((resolve) => {
+        releaseDeleteStart = resolve;
+      });
+      let releaseDeleteQueued;
+      const deleteQueued = new Promise((resolve) => {
+        releaseDeleteQueued = resolve;
+      });
+      let returnClaimedRow = false;
+      let deleteLockRequested = false;
+      const returnFirstLockSpy = vi.spyOn(prisma, '$transaction').mockImplementation(async (operation, options) => {
+        if (typeof operation !== 'function') {
+          return originalReturnFirstTransaction(operation, options);
+        }
+
+        return originalReturnFirstTransaction(async (tx) => {
+          const txProxy = new Proxy(tx, {
+            get(target, property) {
+              if (property === '$queryRaw') {
+                return (...args) => {
+                  deleteLockRequested = true;
+                  releaseDeleteQueued();
+                  return target.$queryRaw(...args);
+                };
+              }
+              if (property === 'rental') {
+                return new Proxy(target.rental, {
+                  get(rentalTarget, rentalProp) {
+                    if (rentalProp === 'updateMany') {
+                      return async (args) => {
+                        const result = await rentalTarget.updateMany(args);
+                        if (args?.where?.id === deleteReturnRaceId && args?.data?.updatedAt) {
+                          returnClaimedRow = true;
+                          releaseDeleteStart();
+                          await waitForBarrier(deleteQueued, 'deleteRentalByAdmin FOR UPDATE enqueue');
+                          await new Promise((resolve) => setTimeout(resolve, 25));
+                        }
+                        return result;
+                      };
+                    }
+                    const val = Reflect.get(rentalTarget, rentalProp);
+                    return typeof val === 'function' ? val.bind(rentalTarget) : val;
+                  },
+                });
+              }
+              const val = Reflect.get(target, property);
+              return typeof val === 'function' ? val.bind(target) : val;
+            },
+          });
+          return operation(txProxy);
+        }, options);
+      });
       let deleteReturnRaceResults;
       try {
-        deleteReturnRaceResults = await Promise.allSettled([
-          deleteRentalByAdmin({
-            actorUserId: ownerUserId,
-            rentalId: deleteReturnRaceId,
-            reason: 'Cross-operation concurrency test',
-            context: { tenantId, branchId },
-          }),
-          processReturn({ rentalId: deleteReturnRaceId }, { tenantId, branchId }),
-        ]);
+        const returnPromise = processReturn({ rentalId: deleteReturnRaceId }, { tenantId, branchId });
+        await waitForBarrier(deleteCanStart, 'processReturn row claim');
+        const deletePromise = deleteRentalByAdmin({
+          actorUserId: ownerUserId,
+          rentalId: deleteReturnRaceId,
+          reason: 'Cross-operation concurrency test',
+          context: { tenantId, branchId },
+        });
+        deleteReturnRaceResults = await Promise.allSettled([deletePromise, returnPromise]);
       } finally {
-        returnFirstBarrier.transactionSpy.mockRestore();
+        returnFirstLockSpy.mockRestore();
       }
-      expect(returnFirstBarrier.getState()).toEqual({
-        transactionIndex: 2,
-        initialReadCount: 2,
-        winnerClaimCount: 1,
+      expect({ returnClaimedRow, deleteLockRequested }).toEqual({
+        returnClaimedRow: true,
+        deleteLockRequested: true,
       });
-      expect(deleteReturnRaceResults.map((result) => result.status)).toEqual(['fulfilled', 'fulfilled']);
+      expect(
+        deleteReturnRaceResults.map((result) => result.status),
+        JSON.stringify(deleteReturnRaceResults.map((result) => (
+          result.status === 'rejected'
+            ? { code: result.reason?.code, meta: result.reason?.meta, message: result.reason?.message }
+            : 'fulfilled'
+        ))),
+      ).toEqual(['fulfilled', 'fulfilled']);
       expect((await prisma.item.findUnique({ where: { id: secondItemId } })).stock).toBe(2);
       const deleteReturnAudit = await prisma.auditLog.findFirst({
         where: { action: 'rental.delete', targetId: deleteReturnRaceId },
@@ -2167,14 +2230,13 @@ describe('unpaid rental lifecycle', () => {
       expect((await callApi('POST', `/api/rentals/${paidRental.body.data.id}/payments`, { token, tenantId, branchId, body: { amount: 100_000, method: 'TUNAI', idempotencyKey: `lifecycle-payment-${suffix}` } })).status).toBe(201);
       const blockedEdit = await callApi('PATCH', `/api/rentals/${paidRental.body.data.id}`, { token, tenantId, branchId, body: { editReason: 'Invoice cannot be lower than payment', customer: { name: 'Paid Edit Customer', phone: '081255500002', guarantee: 'KTP' }, items: [{ id: cheaperItem.id, qty: 1 }], duration: 1 } });
       expect(blockedEdit.status).toBe(409);
-      const cutoffNow = new Date();
-      cutoffNow.setDate(cutoffNow.getDate() + 2);
-      cutoffNow.setHours(10, 0, 0, 0);
+      const jakartaShiftMs = 7 * 60 * 60 * 1000;
+      const jakartaDateKey = new Date(Date.now() + (2 * 24 * 60 * 60 * 1000) + jakartaShiftMs).toISOString().slice(0, 10);
+      const cutoffNow = new Date(`${jakartaDateKey}T10:00:00.000+07:00`);
       vi.useFakeTimers({ now: cutoffNow });
       try {
         const cutoffToken = createAccessToken({ sub: user.id, username: user.username, role: user.role }, env);
-        const cutoffDue = new Date(cutoffNow);
-        cutoffDue.setHours(7, 0, 0, 0);
+        const cutoffDue = new Date(`${jakartaDateKey}T07:00:00.000+07:00`);
         await prisma.rental.update({ where: { id: createdRental.id }, data: { plannedReturnDate: cutoffDue } });
         const returned = await callApi('POST', '/api/returns', { token: cutoffToken, tenantId, branchId, body: { rentalId: createdRental.id, applyLateFee: true, returnNotes: 'Dikembalikan lengkap' } });
         expect(returned.status, JSON.stringify(returned.body)).toBe(200);
@@ -2433,6 +2495,461 @@ describe('rental payment concurrency', () => {
         if (tenant) await deleteTenantForPlatformAdmin(tenant.id, tenant.name);
       }
       if (userId) await prisma.user.deleteMany({ where: { id: userId } });
+    }
+  }, 90_000);
+});
+
+describe('hardening and flexible pricing integration', () => {
+  it('enforces ledger relations, soft-delete recap exclusion, branch-local customers, role isolation, and flexible pricing', async () => {
+    const suffix = `${Date.now()}-${Math.floor(Math.random() * 10_000)}`;
+    let tenantId = '';
+    const createdUserIds = [];
+
+    try {
+      const superuserLogin = await callApi('POST', '/api/auth/login', {
+        body: { username: env.adminUsername, password: env.adminPassword },
+      });
+      expect(superuserLogin.status).toBe(200);
+      const superuserToken = superuserLogin.body.data.token;
+
+      const plan = await prisma.plan.findUnique({ where: { code: 'growth' } });
+      expect(plan).toBeTruthy();
+
+      const storeName = `Hardening Store ${suffix}`;
+      const ownerPassword = `Owner!${suffix}`;
+      const onboarding = await callApi('POST', '/api/admin/tenants/onboard', {
+        token: superuserToken,
+        body: {
+          storeName,
+          storeSlug: `hardening-store-${suffix}`,
+          tenantStatus: 'active',
+          ownerUsername: `hardening-owner-${suffix}`,
+          ownerPassword,
+          initialBranchCode: 'cab-a',
+          initialBranchName: 'Cabang A',
+          planId: plan.id,
+          subscriptionStatus: 'active',
+        },
+      });
+      expect(onboarding.status).toBe(201);
+      tenantId = onboarding.body.data.tenant.id;
+      const branchAId = onboarding.body.data.initialBranch.id;
+      const ownerToken = (await callApi('POST', '/api/auth/login', {
+        body: { username: onboarding.body.data.owner.username, password: ownerPassword },
+      })).body.data.token;
+
+      const branchBRes = await callApi('POST', '/api/branches', {
+        token: ownerToken,
+        body: { tenantId, code: 'cab-b', name: 'Cabang B', status: 'active' },
+      });
+      expect(branchBRes.status).toBe(201);
+      const branchBId = branchBRes.body.data.id;
+
+      // /api/schema access control: 401 unauthenticated, 403 non-superuser, 200 superuser
+      expect((await callApi('GET', '/api/schema')).status).toBe(401);
+      expect((await callApi('GET', '/api/schema', { token: ownerToken })).status).toBe(403);
+      expect((await callApi('GET', '/api/schema', { token: superuserToken })).status).toBe(200);
+
+      // Global admin without membership or with inactive membership / suspended subscription is blocked (403)
+      const globalAdmin = await prisma.user.create({
+        data: {
+          username: `hardening-global-admin-${suffix}`,
+          passwordHash: 'not-used',
+          role: 'admin',
+        },
+      });
+      createdUserIds.push(globalAdmin.id);
+      const globalAdminToken = createAccessToken({
+        sub: globalAdmin.id,
+        username: globalAdmin.username,
+        role: globalAdmin.role,
+      }, env);
+      expect((await callApi('GET', '/api/items', { token: globalAdminToken, tenantId, branchId: branchAId })).status).toBe(403);
+
+      const globalAdminMembership = await prisma.userMembership.create({
+        data: { userId: globalAdmin.id, tenantId, role: 'admin', status: 'inactive' },
+      });
+      expect((await callApi('GET', '/api/items', { token: globalAdminToken, tenantId, branchId: branchAId })).status).toBe(403);
+
+      await prisma.userMembership.update({
+        where: { id: globalAdminMembership.id },
+        data: { status: 'active' },
+      });
+      await prisma.tenantSubscription.update({
+        where: { tenantId },
+        data: { status: 'suspended' },
+      });
+      expect((await callApi('GET', '/api/items', { token: globalAdminToken, tenantId, branchId: branchAId })).status).toBe(403);
+      await prisma.tenantSubscription.update({
+        where: { tenantId },
+        data: { status: 'active' },
+      });
+
+      // Last superuser cannot be demoted
+      const superuserUser = await prisma.user.findUnique({ where: { username: env.adminUsername } });
+      expect(superuserUser).toBeTruthy();
+      const demoteLastSuperuser = await callApi('PATCH', `/api/users/${superuserUser.id}`, {
+        token: superuserToken,
+        body: { username: superuserUser.username, role: 'admin' },
+      });
+      expect(demoteLastSuperuser.status).toBe(409);
+      expect(demoteLastSuperuser.body.message).toBe('At least one superuser account is required');
+
+      // Seed items in Cabang A and Cabang B
+      const itemARes = await callApi('POST', '/api/items', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+        body: { name: 'Tenda Fleksibel A', category: 'Tenda', stock: 10, price: 100_000, image: '' },
+      });
+      expect(itemARes.status).toBe(201);
+      const itemAId = itemARes.body.data.id;
+
+      const itemBRes = await callApi('POST', '/api/items', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchBId,
+        body: { name: 'Tenda Fleksibel B', category: 'Tenda', stock: 10, price: 80_000, image: '' },
+      });
+      expect(itemBRes.status).toBe(201);
+      const itemBId = itemBRes.body.data.id;
+
+      // HIGH-04: Identical phone numbers across Cabang A & Cabang B succeed as separate branch-local customers
+      const sharedPhone = '081233334444';
+      const custARes = await callApi('POST', '/api/customers', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+        body: { name: 'Pelanggan Cabang A', phone: sharedPhone, guarantee: 'KTP' },
+      });
+      expect(custARes.status).toBe(201);
+
+      const custBRes = await callApi('POST', '/api/customers', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchBId,
+        body: { name: 'Pelanggan Cabang B', phone: sharedPhone, guarantee: 'SIM' },
+      });
+      expect(custBRes.status).toBe(201);
+      expect(custBRes.body.data.id).not.toBe(custARes.body.data.id);
+
+      // Same-branch duplicate phone check on PATCH returns 409, while updating other customer with Branch B phone succeeds
+      const otherCustARes = await callApi('POST', '/api/customers', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+        body: { name: 'Pelanggan Lain A', phone: '081255556666', guarantee: 'KTP' },
+      });
+      expect(otherCustARes.status).toBe(201);
+      const duplicateInSameBranch = await callApi('PATCH', `/api/customers/${otherCustARes.body.data.id}`, {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+        body: { name: 'Pelanggan Lain A', phone: sharedPhone, guarantee: 'KTP' },
+      });
+      expect(duplicateInSameBranch.status).toBe(409);
+
+      // Flexible duration (1.5 days) + PERCENT discount (10%) + initialPayment DP
+      const startIso = '2026-07-10T02:00:00.000Z';
+      const flexRentalRes = await callApi('POST', '/api/rentals', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+        body: {
+          customer: { name: 'Penyewa Fleksibel', phone: sharedPhone, guarantee: 'KTP' },
+          items: [{ id: itemAId, qty: 1 }],
+          duration: 1.5,
+          discountType: 'PERCENT',
+          discountValue: 10,
+          rentalStartAt: startIso,
+          initialPayment: {
+            status: 'DP',
+            method: 'QRIS',
+            amount: 35_000,
+            idempotencyKey: `flex-dp-${suffix}`,
+          },
+        },
+      });
+      expect(flexRentalRes.status, JSON.stringify(flexRentalRes.body)).toBe(201);
+      expect(flexRentalRes.body.data).toMatchObject({
+        duration: 1.5,
+        subtotal: 150_000,
+        discount: { type: 'PERCENT', value: 10, amount: 15_000 },
+        total: 135_000,
+        plannedReturnDate: '2026-07-11T14:00:00.000Z',
+        payment: {
+          status: 'SEBAGIAN',
+          paidAmount: 35_000,
+          remainingAmount: 100_000,
+          records: [expect.objectContaining({ amount: 35_000, method: 'QRIS' })],
+        },
+      });
+      // Branch B customer must remain intact
+      const branchBCustomers = await callApi('GET', `/api/customers?q=${sharedPhone}`, {
+        token: ownerToken,
+        tenantId,
+        branchId: branchBId,
+      });
+      expect(branchBCustomers.body.data.items).toHaveLength(1);
+      expect(branchBCustomers.body.data.items[0].name).toBe('Pelanggan Cabang B');
+
+      // Edit rental to 2.5 days + NOMINAL discount 20_000
+      const editedFlex = await callApi('PATCH', `/api/rentals/${flexRentalRes.body.data.id}`, {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+        body: {
+          editReason: 'Perpanjang jadi 2.5 hari + diskon nominal',
+          customer: { name: 'Penyewa Fleksibel', phone: sharedPhone, guarantee: 'KTP' },
+          items: [{ id: itemAId, qty: 1 }],
+          duration: 2.5,
+          discountType: 'NOMINAL',
+          discountValue: 20_000,
+          rentalStartAt: startIso,
+        },
+      });
+      expect(editedFlex.status).toBe(200);
+      expect(editedFlex.body.data).toMatchObject({
+        duration: 2.5,
+        subtotal: 250_000,
+        discount: { type: 'NOMINAL', value: 20_000, amount: 20_000 },
+        total: 230_000,
+        plannedReturnDate: '2026-07-12T14:00:00.000Z',
+        payment: {
+          status: 'SEBAGIAN',
+          paidAmount: 35_000,
+          remainingAmount: 195_000,
+        },
+      });
+
+      // Set plannedReturnDate in the future so lateDays === 0, then return with PERCENT late fee (20%)
+      await prisma.rental.update({
+        where: { id: flexRentalRes.body.data.id },
+        data: { plannedReturnDate: new Date(Date.now() + 24 * 60 * 60 * 1000) },
+      });
+      const percentReturn = await callApi('POST', '/api/returns', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+        body: {
+          rentalId: flexRentalRes.body.data.id,
+          applyLateFee: true,
+          lateFeeMode: 'PERCENT',
+          lateFeePercent: 20,
+          returnNotes: 'Kerusakan ringan 20%',
+        },
+      });
+      expect(percentReturn.status).toBe(200);
+      expect(percentReturn.body.data.rental.charges).toEqual([
+        expect.objectContaining({
+          type: 'LATE_FEE',
+          description: 'Denda 20% dari total sewa',
+          amount: 46_000,
+        }),
+      ]);
+      expect(percentReturn.body.data.rental.payment).toMatchObject({
+        paidAmount: 35_000,
+        totalDue: 276_000,
+        remainingAmount: 241_000,
+      });
+
+      // 0.5-day rental with NOMINAL late fee at lateDays === 0 + verify CRITICAL-01 on all read endpoints
+      const halfDayRental = await callApi('POST', '/api/rentals', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+        body: {
+          customer: { name: 'Penyewa Setengah Hari', phone: '081277770001', guarantee: 'KTP' },
+          items: [{ id: itemAId, qty: 1 }],
+          duration: 0.5,
+          rentalStartAt: '2026-07-15T02:00:00.000Z',
+          rentalEndAt: '2026-07-15T14:00:00.000Z',
+          initialPayment: {
+            status: 'LUNAS',
+            method: 'TUNAI',
+            amount: 50_000,
+            paidAt: '2026-07-15T02:00:00.000Z',
+            idempotencyKey: `half-day-pay-${suffix}`,
+          },
+        },
+      });
+      expect(halfDayRental.status).toBe(201);
+      await prisma.rental.update({
+        where: { id: halfDayRental.body.data.id },
+        data: { plannedReturnDate: new Date(Date.now() + 24 * 60 * 60 * 1000) },
+      });
+      const halfDayReturn = await callApi('POST', '/api/returns', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+        body: {
+          rentalId: halfDayRental.body.data.id,
+          applyLateFee: true,
+          lateFeeMode: 'NOMINAL',
+          lateFeeAmount: 10_000,
+          returnNotes: 'Biaya tambahan manual',
+        },
+      });
+      expect(halfDayReturn.status).toBe(200);
+      expect(halfDayReturn.body.data.rental.charges[0]).toMatchObject({
+        type: 'LATE_FEE',
+        description: 'Denda / biaya tambahan (penyesuaian kasir)',
+        amount: 10_000,
+      });
+
+      // Soft-deleted rental in Cabang B with payment -> excluded from recap summary + delete-verify wrong password -> 403
+      const deletedBranchBRental = await callApi('POST', '/api/rentals', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchBId,
+        body: {
+          customer: { name: 'Penyewa Dihapus', phone: sharedPhone, guarantee: 'KTP' },
+          items: [{ id: itemBId, qty: 1 }],
+          duration: 0.5,
+          rentalStartAt: '2026-07-16T02:00:00.000Z',
+          initialPayment: {
+            status: 'LUNAS',
+            method: 'BANK',
+            amount: 40_000,
+            paidAt: '2026-07-16T02:00:00.000Z',
+            idempotencyKey: `deleted-pay-${suffix}`,
+          },
+        },
+      });
+      expect(deletedBranchBRental.status).toBe(201);
+      const deletedId = deletedBranchBRental.body.data.id;
+
+      // Wrong password on delete-verify & tenant delete returns 403 (not 401)
+      expect((await callApi('POST', `/api/rentals/${deletedId}/delete-verify`, {
+        token: ownerToken,
+        tenantId,
+        branchId: branchBId,
+        body: { password: 'wrong-password' },
+      })).status).toBe(403);
+      expect((await callApi('DELETE', `/api/tenants/${tenantId}`, {
+        token: superuserToken,
+        body: { password: 'wrong-password', confirmationText: storeName },
+      })).status).toBe(403);
+
+      expect((await callApi('POST', `/api/rentals/${deletedId}/delete-verify`, {
+        token: ownerToken,
+        tenantId,
+        branchId: branchBId,
+        body: { password: ownerPassword },
+      })).status).toBe(200);
+      const deletedRes = await callApi('DELETE', `/api/rentals/${deletedId}`, {
+        token: ownerToken,
+        tenantId,
+        branchId: branchBId,
+        body: { reason: 'Hapus transaksi uji', confirmationText: `HAPUS ${deletedId}` },
+      });
+      expect(deletedRes.status).toBe(200);
+      expect(deletedRes.body.data.payment.records).toHaveLength(1);
+
+      // Cabang B recap: deleted rental payment excluded!
+      const branchBRecap = await callApi('GET', '/api/financial/recap?startDate=2026-07-01&endDate=2026-07-31', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchBId,
+      });
+      expect(branchBRecap.status).toBe(200);
+      expect(branchBRecap.body.data.summary).toMatchObject({
+        invoiceRevenue: 0,
+        cashReceived: 0,
+        methods: [],
+      });
+
+      // Cabang A CRITICAL-01: listRentals, dashboard recentRentals, financial/recap, rentals/history all include payments & charges
+      const [listA, dashA, recapA, historyA] = await Promise.all([
+        callApi('GET', '/api/rentals', { token: ownerToken, tenantId, branchId: branchAId }),
+        callApi('GET', '/api/dashboard/summary', { token: ownerToken, tenantId, branchId: branchAId }),
+        callApi('GET', '/api/financial/recap?startDate=2026-07-01&endDate=2026-07-31', { token: ownerToken, tenantId, branchId: branchAId }),
+        callApi('GET', '/api/rentals/history', { token: ownerToken, tenantId, branchId: branchAId }),
+      ]);
+      for (const rows of [
+        listA.body.data,
+        dashA.body.data.recentRentals,
+        recapA.body.data.items,
+        historyA.body.data.items,
+      ]) {
+        const found = rows.find((row) => row.id === flexRentalRes.body.data.id);
+        expect(found).toBeTruthy();
+        expect(found.payment.records).toHaveLength(1);
+        expect(found.charges).toHaveLength(1);
+      }
+
+      // CRITICAL-02: topItems estimatedRevenue multiplies by 2.5 + 0.5 = 3.0 days (300_000, not 350_000)
+      expect(recapA.body.data.summary.topItems[0]).toMatchObject({
+        name: 'Tenda Fleksibel A',
+        qty: 2,
+        estimatedRevenue: 300_000,
+      });
+
+      // Safe 400 errors for invalid calendar range, invalid duration, invalid discount
+      expect((await callApi('GET', '/api/rentals/calendar', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+      })).status).toBe(400);
+
+      // Cross-month active rental overlap check for calendar view
+      const crossMonthRental = await callApi('POST', '/api/rentals', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+        body: {
+          customer: { name: 'Lintas Bulan', phone: sharedPhone, guarantee: 'KTP' },
+          items: [{ id: itemAId, qty: 1 }],
+          duration: 3,
+          rentalStartAt: '2026-08-30T03:00:00.000Z',
+          rentalEndAt: '2026-09-02T03:00:00.000Z',
+        },
+      });
+      expect(crossMonthRental.status).toBe(201);
+      const augustCal = await callApi('GET', '/api/rentals/calendar?startDate=2026-08-01&endDate=2026-08-31', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+      });
+      expect(augustCal.status).toBe(200);
+      expect(augustCal.body.data.some((row) => row.id === crossMonthRental.body.data.id)).toBe(true);
+      const septemberCal = await callApi('GET', '/api/rentals/calendar?startDate=2026-09-01&endDate=2026-09-30', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+      });
+      expect(septemberCal.status).toBe(200);
+      expect(septemberCal.body.data.some((row) => row.id === crossMonthRental.body.data.id)).toBe(true);
+      expect((await callApi('POST', '/api/rentals', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+        body: {
+          customer: { name: 'Bad Duration', phone: '081200009999', guarantee: 'KTP' },
+          items: [{ id: itemAId, qty: 1 }],
+          duration: 0.3,
+        },
+      })).status).toBe(400);
+      expect((await callApi('POST', '/api/rentals', {
+        token: ownerToken,
+        tenantId,
+        branchId: branchAId,
+        body: {
+          customer: { name: 'Bad Discount', phone: '081200009998', guarantee: 'KTP' },
+          items: [{ id: itemAId, qty: 1 }],
+          duration: 1,
+          discountType: 'NOMINAL',
+          discountValue: 999_999,
+        },
+      })).status).toBe(400);
+    } finally {
+      if (tenantId) {
+        const tenant = await prisma.tenant.findUnique({ where: { id: tenantId } });
+        if (tenant) await deleteTenantForPlatformAdmin(tenant.id, tenant.name);
+      }
+      if (createdUserIds.length > 0) {
+        await prisma.user.deleteMany({ where: { id: { in: createdUserIds } } });
+      }
     }
   }, 90_000);
 });

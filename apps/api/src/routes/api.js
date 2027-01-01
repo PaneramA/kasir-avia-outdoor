@@ -157,6 +157,15 @@ export function isSafeClientErrorMessage(message) {
     || value.startsWith('Insufficient stock for ')
     || value.startsWith('Rental already ')
     || value.startsWith('Transaksi belum lunas')
+    || value === 'Calendar range requires startDate and endDate'
+    || value.startsWith('Pembayaran nanti')
+    || value.startsWith('Nominal pembayaran')
+    || value.startsWith('Nominal DP')
+    || value.startsWith('Nominal lunas')
+    || value.startsWith('Tanggal pembayaran awal tidak valid')
+    || value.startsWith('Persentase diskon')
+    || value.startsWith('Nominal diskon')
+    || value.startsWith('Durasi sewa')
     || value === 'At least one admin account is required'
     || value === 'Current password is incorrect'
     || value === 'You cannot delete your own account';
@@ -421,6 +430,7 @@ export async function apiRoute(req, res, env) {
       role: user.role,
       requestedTenantId: targetTenantId,
       requestedBranchId: targetBranchId,
+      requireBranch,
     });
 
     return requestContext;
@@ -692,11 +702,11 @@ export async function apiRoute(req, res, env) {
     if (req.method === 'POST' && pathname === '/api/branches') {
       const user = await ensureAuth();
       const body = createBranchSchema.parse(await readBody(req));
-      await ensureTenantManagerContext({ requestedTenantId: body.tenantId, requireBranch: false });
+      const context = await ensureTenantManagerContext({ requestedTenantId: body.tenantId, requireBranch: false });
       const created = await createBranchForUser({
         userId: user.id,
         role: user.role,
-        tenantId: body.tenantId || 'current',
+        tenantId: context.tenantId,
         payload: body,
       });
       sendSuccess(res, 201, created);
@@ -733,11 +743,11 @@ export async function apiRoute(req, res, env) {
     if (req.method === 'POST' && pathname === '/api/tenant-memberships') {
       const user = await ensureAuth();
       const body = upsertTenantMembershipSchema.parse(await readBody(req));
-      await ensureTenantManagerContext({ requestedTenantId: body.tenantId, requireBranch: false });
+      const context = await ensureTenantManagerContext({ requestedTenantId: body.tenantId, requireBranch: false });
       const saved = await upsertTenantMembershipForUser({
         actorUserId: user.id,
         actorRole: user.role,
-        tenantId: body.tenantId || 'current',
+        tenantId: context.tenantId,
         payload: body,
       });
       sendSuccess(res, 201, saved);
@@ -773,14 +783,14 @@ export async function apiRoute(req, res, env) {
     if (req.method === 'POST' && pathname === '/api/branch-access') {
       const user = await ensureAuth();
       const body = upsertBranchAccessSchema.parse(await readBody(req));
-      await ensureTenantManagerContext({
+      const context = await ensureTenantManagerContext({
         requestedTenantId: body.tenantId,
         requestedBranchId: body.branchId,
       });
       const saved = await upsertBranchAccessForUser({
         actorUserId: user.id,
         actorRole: user.role,
-        tenantId: body.tenantId || 'current',
+        tenantId: context.tenantId,
         payload: body,
       });
       sendSuccess(res, 201, saved);
@@ -960,11 +970,11 @@ export async function apiRoute(req, res, env) {
     if (req.method === 'POST' && pathname === '/api/users/tenant') {
       const user = await ensureAuth();
       const body = createTenantUserSchema.parse(await readBody(req));
-      await ensureTenantManagerContext({ requestedTenantId: body.tenantId, requireBranch: false });
+      const context = await ensureTenantManagerContext({ requestedTenantId: body.tenantId, requireBranch: false });
       const created = await createTenantUserForUser({
         actorUserId: user.id,
         actorRole: user.role,
-        tenantId: body.tenantId || 'current',
+        tenantId: context.tenantId,
         payload: body,
         passwordPepper: env.passwordPepper,
       });
@@ -1060,6 +1070,7 @@ export async function apiRoute(req, res, env) {
     }
 
     if (req.method === 'GET' && pathname === '/api/schema') {
+      await ensurePlatformAdmin();
       sendSuccess(res, 200, await getSchemaSummary());
       return true;
     }
@@ -1384,7 +1395,7 @@ export async function apiRoute(req, res, env) {
     }
 
     if (message === 'Invalid password') {
-      sendError(res, 401, message);
+      sendError(res, 403, message);
       return true;
     }
 
@@ -1432,7 +1443,21 @@ export async function apiRoute(req, res, env) {
       return true;
     }
 
-    if (message === 'At least one admin account is required') {
+    if (error?.code === 'P2002') {
+      const targetText = Array.isArray(error?.meta?.target)
+        ? error.meta.target.join(',')
+        : String(error?.meta?.target || '');
+      const conflictMessage = targetText.toLowerCase().includes('phone')
+        ? 'Nomor HP pelanggan sudah terdaftar di cabang ini.'
+        : 'Data yang sama sudah terdaftar.';
+      sendError(res, 409, conflictMessage);
+      return true;
+    }
+
+    if (
+      message === 'At least one admin account is required'
+      || message === 'At least one superuser account is required'
+    ) {
       sendError(res, 409, message);
       return true;
     }

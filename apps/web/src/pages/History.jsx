@@ -26,6 +26,18 @@ function formatPaymentSummary(rental) {
     return { status, method, paidAmount, remainingAmount };
 }
 
+function formatDiscountSummary(rental) {
+    const amount = Number(rental?.discount?.amount || 0);
+    if (!Number.isFinite(amount) || amount <= 0) {
+        return '';
+    }
+
+    const type = String(rental?.discount?.type || 'NOMINAL').trim().toUpperCase();
+    const rawValue = Number(rental?.discount?.value || 0);
+    const percentPrefix = type === 'PERCENT' && Number.isFinite(rawValue) && rawValue > 0 ? `(${rawValue}%) ` : '';
+    return `Diskon ${percentPrefix}- Rp ${amount.toLocaleString()}`;
+}
+
 function getIdentityCardHoldLabel(rental) {
     return rental?.customer?.identityCardHeld === false ? 'Kartu tidak ditahan' : 'Kartu ditahan';
 }
@@ -40,10 +52,12 @@ function renderIdentityCardHoldBadge(rental) {
 
 const History = ({
     currentUser,
+    activeTenantRole = '',
     tenantId,
     branchId,
     inventory = [],
     categories = [],
+    tenantSettings = null,
     onUpdateRental,
     onRecordRentalPayment,
     onRecordPayment,
@@ -131,9 +145,9 @@ const History = ({
     const isLoadingMoreHistory = isHistoryValidating && rentalPages.length > 0;
 
     const isAdmin = useMemo(() => {
-        const role = String(currentUser?.role || '').trim().toLowerCase();
-        return role === 'admin' || role === 'superuser';
-    }, [currentUser?.role]);
+        const normalize = (value) => String(value || '').trim().toLowerCase();
+        return ['owner', 'admin'].includes(normalize(activeTenantRole)) || normalize(currentUser?.role) === 'superuser';
+    }, [activeTenantRole, currentUser?.role]);
 
     const closeDeleteModal = () => {
         setSelectedRental(null);
@@ -391,6 +405,7 @@ const History = ({
                             <div className="space-y-3 p-3 sm:p-4 md:hidden">
                                 {sortedFilteredRentals.map((rental) => {
                                     const payment = formatPaymentSummary(rental);
+                                    const discountSummary = formatDiscountSummary(rental);
                                     return (
                                     <article key={rental.id} className="rounded-md border border-border bg-bg-main p-4">
                                         <div className="mb-2 flex items-start justify-between gap-2">
@@ -420,8 +435,12 @@ const History = ({
                                             <p className="text-xs text-text-muted">{rental.customer.phone}</p>
                                         </div>
 
-                                        <p className="text-xs text-text-muted">{rental.items.map((item) => `${item.name} (x${item.qty})`).join(', ')}</p>
-                                        <p className="mt-2 text-sm font-bold text-text-main">Rp {(rental.finalTotal ?? rental.total ?? 0).toLocaleString()}</p>
+                                        <p className="text-xs text-text-muted">{(rental.items || []).map((item) => `${item.name} (x${item.qty})`).join(', ')}</p>
+                                        <p className="mt-1 text-xs font-medium text-text-main">{Number(rental.duration || 0)} Hari</p>
+                                        <p className="mt-1 text-sm font-bold text-text-main">Rp {(rental.finalTotal ?? rental.total ?? 0).toLocaleString()}</p>
+                                        {discountSummary && (
+                                            <p className="mt-0.5 text-[0.72rem] text-accent">{discountSummary}</p>
+                                        )}
                                         <p className="mt-1 text-[0.72rem] text-text-muted">
                                             {payment.status} • {payment.method} • Terbayar Rp {payment.paidAmount.toLocaleString()} • Sisa Rp {payment.remainingAmount.toLocaleString()}
                                         </p>
@@ -489,6 +508,7 @@ const History = ({
                                 <tbody>
                                     {sortedFilteredRentals.map((rental) => {
                                         const payment = formatPaymentSummary(rental);
+                                    const discountSummary = formatDiscountSummary(rental);
                                         return (
                                         <tr key={rental.id} className="group transition-colors hover:bg-surface-hover">
                                             <td className="align-top border-b border-border/50 p-4">
@@ -511,7 +531,7 @@ const History = ({
                                             </td>
                                             <td className="max-w-[250px] align-top border-b border-border/50 p-4">
                                                 <div className="mb-1 text-[0.85rem] font-medium text-text-main">
-                                                    {rental.duration} Hari
+                                                    {Number(rental.duration || 0)} Hari
                                                 </div>
                                                 <ul className="list-disc pl-4 text-[0.8rem] text-text-muted">
                                                     {rental.items.map((item, idx) => (
@@ -553,6 +573,12 @@ const History = ({
                                                 <div className="mb-1 text-[1.05rem] font-bold text-text-main">
                                                     Rp {(rental.finalTotal ?? rental.total ?? 0).toLocaleString()}
                                                 </div>
+
+                                                {discountSummary && (
+                                                    <div className="mb-1 text-[0.72rem] text-accent">
+                                                        {discountSummary}
+                                                    </div>
+                                                )}
 
                                                 {rental.status === 'Returned' && rental.additionalFee > 0 && (
                                                     <div className="inline-block rounded bg-[#e74c3c]/10 px-2 py-0.5 text-[0.75rem] text-[#e74c3c]">
@@ -740,6 +766,7 @@ const History = ({
                     rental={editingRental}
                     inventory={inventory}
                     categories={categories}
+                    tenantSettings={tenantSettings}
                     onClose={closeEditModal}
                     onSubmit={handleUpdateRental}
                 />

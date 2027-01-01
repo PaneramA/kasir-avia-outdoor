@@ -25,6 +25,7 @@ export default function Return({
   userId = '',
   tenantId = '',
   branchId = '',
+  tenantSettings = null,
   onProcessReturn,
   onUpdateRental,
   onRecordRentalPayment,
@@ -157,6 +158,7 @@ export default function Return({
           rental={selectedRental}
           inventory={inventory}
           categories={categories}
+          tenantSettings={tenantSettings}
           onClose={() => setSelectedRental(null)}
           onProcessReturn={onProcessReturn}
           onUpdateRental={onUpdateRental}

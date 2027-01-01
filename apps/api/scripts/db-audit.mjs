@@ -3,6 +3,7 @@ import { PrismaClient } from '@prisma/client';
 const prisma = new PrismaClient();
 
 const RETURNED_STATUSES = new Set(['returned', 'selesai', 'completed', 'done']);
+const ALLOWED_ROLES = new Set(['admin', 'superuser', 'kasir']);
 
 function normalizeStatus(rawStatus) {
   return String(rawStatus || '').trim().toLowerCase();
@@ -64,7 +65,7 @@ async function main() {
 
   const usersWithUnexpectedRole = users.filter((user) => {
     const role = String(user.role || '').trim().toLowerCase();
-    return role !== 'admin' && role !== 'kasir';
+    return !ALLOWED_ROLES.has(role);
   });
 
   const result = {

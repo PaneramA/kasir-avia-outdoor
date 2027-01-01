@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  escapeCsvCell,
   filterRentalsByTransactionDate,
   formatMonthLabel,
   getFinancialClosingDay,
@@ -117,5 +118,43 @@ describe('financial calculations', () => {
       cashReceived: 40_000,
       methods: [{ method: 'QRIS', count: 1, revenue: 40_000 }],
     });
+  });
+
+  it('multiplies top item estimatedRevenue by rental duration including fractional days', () => {
+    const recap = getFinancialRecap([
+      {
+        id: 'r-half',
+        date: '2026-07-10T03:00:00Z',
+        duration: 1.5,
+        finalTotal: 150_000,
+        payment: { method: 'TUNAI' },
+        items: [{ id: 'tent', name: 'Tenda', qty: 2, price: 50_000 }],
+      },
+      {
+        id: 'r-three',
+        date: '2026-07-11T03:00:00Z',
+        duration: 3,
+        finalTotal: 150_000,
+        payment: { method: 'QRIS' },
+        items: [{ id: 'tent', name: 'Tenda', qty: 1, price: 50_000 }],
+      },
+    ], { startDate: '2026-07-01', endDate: '2026-07-31', financialClosingDay: 31 });
+
+    expect(recap.topItems[0]).toMatchObject({
+      name: 'Tenda',
+      qty: 3,
+      estimatedRevenue: 300_000,
+    });
+  });
+
+  it('neutralizes CSV formula injection prefixes before RFC-4180 quoting', () => {
+    expect(escapeCsvCell('=CMD|\' /C calc\'!A0')).toBe("'=CMD|' /C calc'!A0");
+    expect(escapeCsvCell('+1')).toBe("'+1");
+    expect(escapeCsvCell('-2')).toBe("'-2");
+    expect(escapeCsvCell('@SUM(1,2)')).toBe('"\'@SUM(1,2)"');
+    expect(escapeCsvCell('\t=1+1')).toBe("'\t=1+1");
+    expect(escapeCsvCell('\r=1+1')).toBe('"\'\r=1+1"');
+    expect(escapeCsvCell('Budi, "Santoso"')).toBe('"Budi, ""Santoso"""');
+    expect(escapeCsvCell(null)).toBe('');
   });
 });

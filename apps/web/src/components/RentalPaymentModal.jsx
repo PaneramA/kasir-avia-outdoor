@@ -51,7 +51,7 @@ export default function RentalPaymentModal({ isOpen, rental, onClose, onSubmit }
     setNote('');
     setErrorMessage('');
     setIsSubmitting(false);
-  }, [isOpen, rental?.id]);
+  }, [isOpen, rental?.id, remainingAmount]);
 
   if (!isOpen || !rental) {
     return null;
@@ -80,12 +80,15 @@ export default function RentalPaymentModal({ isOpen, rental, onClose, onSubmit }
     setErrorMessage('');
     setIsSubmitting(true);
     try {
+      if (!idempotencyKeyRef.current) {
+        idempotencyKeyRef.current = createIdempotencyKey();
+      }
       await onSubmit({
         amount: parsedAmount,
         method,
         paidAt: parsedPaidAt.toISOString(),
         note: note.trim(),
-        idempotencyKey: idempotencyKeyRef.current || createIdempotencyKey(),
+        idempotencyKey: idempotencyKeyRef.current,
       });
       idempotencyKeyRef.current = createIdempotencyKey();
       onClose();
