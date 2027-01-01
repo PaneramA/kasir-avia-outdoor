@@ -115,14 +115,14 @@ describe('calculateRentalDurationFromRange', () => {
     )).toBe(2);
 
     expect(calculateRentalDurationFromRange(
-      new Date(2026, 8, 1, 9, 0, 0, 0),
-      new Date(2026, 8, 2, 7, 59, 59, 999),
+      new Date('2026-09-01T09:00:00.000+07:00'),
+      new Date('2026-09-02T07:59:59.999+07:00'),
       { mode: 'DAILY_CUTOFF', cutoffHour: 8, cutoffMinute: 0 },
     )).toBe(1);
 
     expect(calculateRentalDurationFromRange(
-      new Date(2026, 8, 1, 9, 0, 0, 0),
-      new Date(2026, 8, 2, 8, 0, 0, 0),
+      new Date('2026-09-01T09:00:00.000+07:00'),
+      new Date('2026-09-02T08:00:00.000+07:00'),
       { mode: 'DAILY_CUTOFF', cutoffHour: 8, cutoffMinute: 0 },
     )).toBe(2);
   });

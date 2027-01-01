@@ -2230,14 +2230,13 @@ describe('unpaid rental lifecycle', () => {
       expect((await callApi('POST', `/api/rentals/${paidRental.body.data.id}/payments`, { token, tenantId, branchId, body: { amount: 100_000, method: 'TUNAI', idempotencyKey: `lifecycle-payment-${suffix}` } })).status).toBe(201);
       const blockedEdit = await callApi('PATCH', `/api/rentals/${paidRental.body.data.id}`, { token, tenantId, branchId, body: { editReason: 'Invoice cannot be lower than payment', customer: { name: 'Paid Edit Customer', phone: '081255500002', guarantee: 'KTP' }, items: [{ id: cheaperItem.id, qty: 1 }], duration: 1 } });
       expect(blockedEdit.status).toBe(409);
-      const cutoffNow = new Date();
-      cutoffNow.setDate(cutoffNow.getDate() + 2);
-      cutoffNow.setHours(10, 0, 0, 0);
+      const jakartaShiftMs = 7 * 60 * 60 * 1000;
+      const jakartaDateKey = new Date(Date.now() + (2 * 24 * 60 * 60 * 1000) + jakartaShiftMs).toISOString().slice(0, 10);
+      const cutoffNow = new Date(`${jakartaDateKey}T10:00:00.000+07:00`);
       vi.useFakeTimers({ now: cutoffNow });
       try {
         const cutoffToken = createAccessToken({ sub: user.id, username: user.username, role: user.role }, env);
-        const cutoffDue = new Date(cutoffNow);
-        cutoffDue.setHours(7, 0, 0, 0);
+        const cutoffDue = new Date(`${jakartaDateKey}T07:00:00.000+07:00`);
         await prisma.rental.update({ where: { id: createdRental.id }, data: { plannedReturnDate: cutoffDue } });
         const returned = await callApi('POST', '/api/returns', { token: cutoffToken, tenantId, branchId, body: { rentalId: createdRental.id, applyLateFee: true, returnNotes: 'Dikembalikan lengkap' } });
         expect(returned.status, JSON.stringify(returned.body)).toBe(200);
